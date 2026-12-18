@@ -1,0 +1,150 @@
+<!doctype html>
+<html lang="ar" dir="rtl">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>شاتك</title>
+<meta name="description" content="ماسنجر بسيط: اسم مستخدم وكلمة مرور، وخلاص.">
+<meta name="theme-color" content="#603C92">
+<meta name="mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+<meta name="apple-mobile-web-app-title" content="شاتك">
+<link rel="manifest" href="/manifest.webmanifest">
+<link rel="icon" href="/favicon.ico">
+<link rel="apple-touch-icon" href="/apple-touch-icon.png">
+<link rel="stylesheet" href="/styles.css">
+</head>
+<body>
+
+<!-- شاشة الدخول والتسجيل -->
+<section id="screen-auth" class="screen screen-auth">
+  <button class="icon-btn theme-toggle js-theme" aria-label="تبديل الوضع الليلي" title="الوضع الليلي / النهاري">
+    <svg class="icon-moon" viewBox="0 0 24 24" aria-hidden="true"><path d="M21 12.8A9 9 0 1 1 11.2 3a7 7 0 0 0 9.8 9.8z"/></svg>
+    <svg class="icon-sun" viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="4"/><path d="M12 2v2m0 16v2M2 12h2m16 0h2M4.9 4.9l1.4 1.4m11.4 11.4 1.4 1.4M19.1 4.9l-1.4 1.4M6.3 17.7l-1.4 1.4"/></svg>
+  </button>
+
+  <div class="auth-card">
+    <img class="auth-logo" src="/icon-192.png" alt="" width="76" height="76">
+    <h1 class="auth-title">شاتك</h1>
+    <p class="auth-sub">رسايل بينك وبين أصحابك — باسم مستخدم وكلمة مرور بس</p>
+
+    <div class="tabs" role="tablist">
+      <button class="tab is-active" data-tab="login" role="tab" aria-selected="true">دخول</button>
+      <button class="tab" data-tab="register" role="tab" aria-selected="false">حساب جديد</button>
+    </div>
+
+    <form id="auth-form" novalidate>
+      <label class="field">
+        <span>اسم المستخدم</span>
+        <input id="auth-username" name="username" type="text" dir="ltr" autocomplete="username"
+               autocapitalize="none" autocorrect="off" spellcheck="false" maxlength="20" placeholder="youssef" required>
+      </label>
+
+      <label class="field" id="display-wrap" hidden>
+        <span>الاسم الظاهر (اختياري)</span>
+        <input id="auth-display" name="displayName" type="text" maxlength="40" placeholder="يوسف">
+      </label>
+
+      <label class="field" id="code-wrap" hidden>
+        <span>كود الدعوة</span>
+        <input id="auth-code" name="code" type="text" dir="ltr" autocomplete="off" autocapitalize="none" spellcheck="false" placeholder="من صاحب التطبيق">
+      </label>
+
+      <label class="field">
+        <span>كلمة المرور</span>
+        <input id="auth-password" name="password" type="password" dir="ltr" autocomplete="current-password"
+               maxlength="100" placeholder="••••••" required>
+      </label>
+
+      <p id="auth-error" class="error" role="alert"></p>
+      <button class="btn btn-primary" id="auth-submit" type="submit">دخول</button>
+    </form>
+
+    <p class="fineprint">مفيش إيميل ولا رقم موبايل ولا كود تحقق. اسم وكلمة مرور وخلاص — بس احفظهم كويس، لأن مفيش استرجاع بكلمة المرور.</p>
+  </div>
+</section>
+
+<!-- قائمة المحادثات -->
+<section id="screen-list" class="screen screen-list" hidden>
+  <header class="topbar">
+    <div class="topbar-title">
+      <img src="/icon-192.png" alt="" width="28" height="28" class="brand-icon">
+      <h1>شاتك</h1>
+    </div>
+    <div class="topbar-actions">
+      <button class="icon-btn" id="btn-install" title="ثبّت التطبيق على الشاشة" aria-label="ثبّت التطبيق" hidden>
+        <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 3v11m0 0 4-4m-4 4-4-4M5 17v2a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2v-2"/></svg>
+      </button>
+      <button class="icon-btn js-theme" title="الوضع الليلي / النهاري" aria-label="تبديل الوضع الليلي">
+        <svg class="icon-moon" viewBox="0 0 24 24" aria-hidden="true"><path d="M21 12.8A9 9 0 1 1 11.2 3a7 7 0 0 0 9.8 9.8z"/></svg>
+        <svg class="icon-sun" viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="4"/><path d="M12 2v2m0 16v2M2 12h2m16 0h2M4.9 4.9l1.4 1.4m11.4 11.4 1.4 1.4M19.1 4.9l-1.4 1.4M6.3 17.7l-1.4 1.4"/></svg>
+      </button>
+      <button class="icon-btn" id="btn-new" title="محادثة جديدة" aria-label="محادثة جديدة">
+        <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 5v14M5 12h14"/></svg>
+      </button>
+      <button class="icon-btn" id="btn-logout" title="تسجيل خروج" aria-label="تسجيل خروج">
+        <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M15 17l5-5-5-5M20 12H9M12 4H6a2 2 0 0 0-2 2v12a2 2 0 0 0 2 2h6"/></svg>
+      </button>
+    </div>
+  </header>
+
+  <div class="me-strip">إنت داخل باسم <b id="me-username">—</b></div>
+  <div id="warn-banner" class="warn" hidden>
+    <b>تنبيه:</b> الرسايل هنا مش محفوظة بشكل دائم على السيرفر المجاني. راجع خطوة قاعدة البيانات في ملف README.
+  </div>
+
+  <ul id="chat-list" class="chat-list"></ul>
+
+  <div id="list-empty" class="empty" hidden>
+    <p class="empty-emoji">💬</p>
+    <p>مفيش محادثات لسه</p>
+    <button class="btn btn-primary" id="btn-start">ابدأ محادثة</button>
+  </div>
+</section>
+
+<!-- شاشة المحادثة -->
+<section id="screen-chat" class="screen screen-chat" hidden>
+  <header class="topbar chat-topbar">
+    <button class="icon-btn" id="btn-back" aria-label="رجوع">
+      <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M9 5l7 7-7 7"/></svg>
+    </button>
+    <div class="peer">
+      <div class="avatar" id="peer-avatar" aria-hidden="true"></div>
+      <div class="peer-meta">
+        <div class="peer-name" id="peer-name">—</div>
+        <div class="status" id="peer-status"></div>
+      </div>
+    </div>
+  </header>
+
+  <div id="messages" class="messages" aria-live="polite"></div>
+  <div id="typing" class="typing" hidden>بيكتب…</div>
+
+  <form id="composer" class="composer">
+    <textarea id="input" rows="1" placeholder="اكتب رسالة…" autocomplete="off" maxlength="4000"></textarea>
+    <button class="send-btn" type="submit" aria-label="إرسال">
+      <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M20 12L4 4l3 8-3 8 16-8z"/></svg>
+    </button>
+  </form>
+</section>
+
+<!-- ورقة البحث عن مستخدم -->
+<div id="sheet" class="sheet" hidden>
+  <div class="sheet-panel" role="dialog" aria-modal="true" aria-labelledby="sheet-title">
+    <header class="sheet-head">
+      <h2 id="sheet-title">محادثة جديدة</h2>
+      <button class="icon-btn" id="sheet-close" aria-label="إغلاق">
+        <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M6 6l12 12M18 6L6 18"/></svg>
+      </button>
+    </header>
+    <input id="search-input" class="search-input" type="search" dir="ltr" placeholder="اسم المستخدم" autocomplete="off" autocapitalize="none" spellcheck="false">
+    <p class="hint">اكتب اسم المستخدم زي ما صاحبك سجّل بيه بالظبط، واختاره من النتايج.</p>
+    <ul id="search-results" class="chat-list"></ul>
+    <p id="search-empty" class="hint" hidden>مفيش حد بالاسم ده. اتأكد من الاسم، أو اسأل صاحبك يبعتلك اسمه.</p>
+  </div>
+</div>
+
+<script src="/app.js" defer></script>
+</body>
+</html>

@@ -1,0 +1,16 @@
+{
+  "name": "chatk",
+  "version": "1.0.0",
+  "private": true,
+  "description": "Chatk — ماسنجر شخصي بسيط باسم مستخدم وكلمة مرور فقط",
+  "main": "server.js",
+  "scripts": {
+    "start": "node server.js"
+  },
+  "engines": {
+    "node": ">=20"
+  },
+  "dependencies": {
+    "pg": "^8.11.5"
+  }
+}
