@@ -1,6 +1,6 @@
 'use strict';
 /*
- * شاتك — ماسنجر شخصي بسيط
+ * شاتك (Chatk) — ماسنجر شخصي بسيط
  * Node.js فقط. لا مكتبات خارجية إلا "pg" عند استخدام قاعدة بيانات Postgres.
  * التشغيل: node server.js
  */
@@ -17,13 +17,17 @@ const APP_NAME = process.env.APP_NAME || 'شاتك';   // الاسم اللي ي
 const APP_SLUG = 'Chatk';                         // الاسم الإنجليزي (الريبو والمانيفست)
 const SIGNUP_CODE = process.env.SIGNUP_CODE || ''; // اختياري: لو حطيته، التسجيل يحتاج كود دعوة
 
-const MAX_BODY = 4000;          // أقصى طول للرسالة
+const MAX_BODY = 4000;             // أقصى طول للرسالة النصية
+const MAX_BIO = 160;               // أقصى طول للوصف
 const MAX_USERNAME = 20;
 const MIN_USERNAME = 3;
 const MIN_PASSWORD = 6;
 const SESSION_DAYS = 90;
+const MAX_IMAGE_BYTES = 8 * 1024 * 1024;
+const MAX_VOICE_BYTES = 6 * 1024 * 1024;
 
 const USERNAME_RE = /^[\p{L}\p{N}_.]+$/u;
+const MEDIA_KINDS = new Set(['image', 'voice']);
 
 /* ------------------------------------------------------------------ */
 /* أدوات عامة                                                          */
@@ -51,7 +55,6 @@ function validUsername(name) {
   return USERNAME_RE.test(n);
 }
 
-/* كلمة المرور: scrypt مع ملح عشوائي */
 function hashPassword(password) {
   const salt = crypto.randomBytes(16);
   const hash = crypto.scryptSync(password, salt, 64);
@@ -75,13 +78,129 @@ function hashToken(token) {
   return crypto.createHash('sha256').update(token).digest('hex');
 }
 
+/* محادثة فردية: مفتاح ثابت مهما كان ترتيب الطرفين */
+function dmKey(a, b) {
+  return 'dm:' + [a, b].sort().join('|');
+}
+
+function groupKey(id) {
+  return 'g:' + id;
+}
+
+function profileKey(userId) {
+  return 'profile:' + userId;
+}
+
+const MIME_EXT = {
+  'image/jpeg': 'jpg',
+  'image/png': 'png',
+  'image/webp': 'webp',
+  'image/gif': 'gif',
+  'audio/webm': 'webm',
+  'audio/ogg': 'ogg',
+  'audio/mp4': 'm4a',
+  'audio/mpeg': 'mp3',
+  'audio/aac': 'aac',
+};
+
+function cleanMime(raw) {
+  const mime = String(raw || '').split(';')[0].trim().toLowerCase();
+  return MIME_EXT[mime] ? mime : '';
+}
+
+/* ------------------------------------------------------------------ */
+/* تجهيز شكل المحادثة في القائمة (مشترك بين التخزينين)                  */
+/* ------------------------------------------------------------------ */
+
+function pubUser(u) {
+  if (!u) return null;
+  return {
+    id: u.id,
+    username: u.username,
+    displayName: u.displayName || u.username,
+    bio: u.bio || '',
+    avatar: u.avatar || null,
+  };
+}
+
+function pubMessage(m) {
+  const deleted = !!m.deletedAt;
+  return {
+    id: m.id,
+    from: m.from,
+    to: m.to || null,
+    groupId: m.groupId || null,
+    kind: deleted ? 'deleted' : m.kind || 'text',
+    body: deleted ? '' : m.body || '',
+    mediaId: deleted ? null : m.mediaId || null,
+    at: m.at,
+    readAt: m.readAt || null,
+    deleted,
+  };
+}
+
+/* فلترة المحادثات: المحظور والمخفي */
+function filterChatEntries(entries, blocks, hides, userId) {
+  return entries.filter((entry) => {
+    if (entry.type !== 'dm' || !entry.peer) return true;
+    const peerId = entry.peer.id;
+    const blocked = blocks.some(
+      (b) =>
+        (b.blockerId === userId && b.blockedId === peerId) || (b.blockerId === peerId && b.blockedId === userId)
+    );
+    if (blocked) return false;
+    const hide = hides.find((h) => h.peerId === peerId);
+    if (hide) {
+      if (!entry.last) return false;
+      if (entry.last.id <= hide.upToId) return false;
+    }
+    return true;
+  });
+}
+
+function makeChatEntry({ type, id, peer, group, last, unread }) {
+  const entry = {
+    key: type === 'group' ? groupKey(id) : 'dm:' + id,
+    type,
+    id,
+    last: last
+      ? {
+          id: last.id,
+          from: last.from,
+          kind: last.deletedAt || last.deleted ? 'deleted' : last.kind || 'text',
+          body: last.body || '',
+          at: last.at,
+          readAt: last.readAt || null,
+        }
+      : null,
+    unread: unread || 0,
+    sortId: last ? last.id : 0,
+  };
+  if (type === 'dm') entry.peer = peer;
+  else entry.group = group;
+  return entry;
+}
+
 /* ------------------------------------------------------------------ */
 /* التخزين ١: ملف JSON على القرص (بدون أي إعداد)                        */
 /* ------------------------------------------------------------------ */
 
 function createFileStore() {
   const file = path.join(DATA_DIR, 'store.json');
-  let db = { seq: 0, users: [], sessions: [], messages: [] };
+  const mediaDir = path.join(DATA_DIR, 'media');
+  let db = {
+    seq: 0,
+    users: [],
+    sessions: [],
+    messages: [],
+    chatGroups: [],
+    groupMembers: [],
+    groupReads: [],
+    media: [],
+    requests: [],
+    blocks: [],
+    hides: [],
+  };
   let timer = null;
   let writing = false;
   let dirty = false;
@@ -95,9 +214,27 @@ function createFileStore() {
         db.sessions = parsed.sessions || [];
         db.messages = parsed.messages || [];
         db.seq = parsed.seq || 0;
+        db.chatGroups = parsed.chatGroups || [];
+        db.groupMembers = parsed.groupMembers || [];
+        db.groupReads = parsed.groupReads || [];
+        db.media = parsed.media || [];
+        db.requests = parsed.requests || [];
+        db.blocks = parsed.blocks || [];
+        db.hides = parsed.hides || [];
       }
     } catch (err) {
       console.error('[store] تعذّر قراءة الملف، سنبدأ بقاعدة فارغة:', err.message);
+    }
+    // ترقية ناعمة للبيانات القديمة
+    for (const u of db.users) {
+      if (u.bio === undefined) u.bio = '';
+      if (u.avatar === undefined) u.avatar = null;
+    }
+    for (const m of db.messages) {
+      if (m.kind === undefined) m.kind = 'text';
+      if (m.groupId === undefined) m.groupId = null;
+      if (m.mediaId === undefined) m.mediaId = null;
+      if (m.deletedAt === undefined) m.deletedAt = null;
     }
   }
 
@@ -131,13 +268,25 @@ function createFileStore() {
 
   load();
 
-  const pub = (u) => (u ? { id: u.id, username: u.username, displayName: u.displayName || u.username } : null);
+  const userById = (id) => db.users.find((u) => u.id === id);
+  const isMember = (groupId, userId) =>
+    db.groupMembers.some((gm) => gm.groupId === groupId && gm.userId === userId);
 
   return {
     kind: 'file',
     durable: false,
+
     async init() {},
-    async close() { if (timer) { clearTimeout(timer); timer = null; } writeNow(); },
+
+    async close() {
+      if (timer) {
+        clearTimeout(timer);
+        timer = null;
+      }
+      writeNow();
+    },
+
+    /* ------------------------------ المستخدمون ------------------------------ */
 
     async createUser({ username, displayName, passHash }) {
       const key = usernameKey(username);
@@ -148,21 +297,22 @@ function createFileStore() {
         key,
         displayName: (displayName || '').trim() || normalizeUsername(username),
         passHash,
+        bio: '',
+        avatar: null,
         createdAt: nowISO(),
       };
       db.users.push(user);
       save();
-      return pub(user);
+      return pubUser(user);
     },
 
     async findUserByKey(key) {
       const u = db.users.find((x) => x.key === key);
-      return u ? { ...pub(u), passHash: u.passHash } : null;
+      return u ? { ...pubUser(u), passHash: u.passHash } : null;
     },
 
     async findUserById(id) {
-      const u = db.users.find((x) => x.id === id);
-      return pub(u);
+      return pubUser(userById(id));
     },
 
     async searchUsers(query, excludeId, limit = 12) {
@@ -172,12 +322,30 @@ function createFileStore() {
       const contains = [];
       for (const u of db.users) {
         if (u.id === excludeId) continue;
-        if (u.key === q) starts.unshift(pub(u));
-        else if (u.key.startsWith(q)) starts.push(pub(u));
-        else if (u.key.includes(q) || (u.displayName || '').toLowerCase().includes(q)) contains.push(pub(u));
+        if (u.key === q) starts.unshift(pubUser(u));
+        else if (u.key.startsWith(q)) starts.push(pubUser(u));
+        else if (u.key.includes(q) || (u.displayName || '').toLowerCase().includes(q)) contains.push(pubUser(u));
       }
       return starts.concat(contains).slice(0, limit);
     },
+
+    async updateProfile(userId, { bio }) {
+      const u = userById(userId);
+      if (!u) return null;
+      u.bio = String(bio || '').slice(0, MAX_BIO);
+      save();
+      return pubUser(u);
+    },
+
+    async setAvatar(userId, mediaId) {
+      const u = userById(userId);
+      if (!u) return null;
+      u.avatar = mediaId;
+      save();
+      return pubUser(u);
+    },
+
+    /* ------------------------------ الجلسات ------------------------------ */
 
     async createSession(tokenHash, userId) {
       db.sessions.push({ tokenHash, userId, createdAt: nowISO() });
@@ -196,21 +364,40 @@ function createFileStore() {
       save();
     },
 
-    async createMessage({ senderId, recipientId, body }) {
+    /* ------------------------------ الرسايل ------------------------------ */
+
+    async createMessage({ senderId, recipientId, groupId, kind, body, mediaId }) {
       db.seq += 1;
-      const msg = { id: db.seq, from: senderId, to: recipientId, body, at: nowISO(), readAt: null };
+      const msg = {
+        id: db.seq,
+        from: senderId,
+        to: recipientId || null,
+        groupId: groupId || null,
+        kind: kind || 'text',
+        body: body || '',
+        mediaId: mediaId || null,
+        at: nowISO(),
+        readAt: null,
+        deletedAt: null,
+      };
       db.messages.push(msg);
       save();
-      return msg;
+      return pubMessage(msg);
     },
 
-    async listMessages(userId, peerId, beforeId, limit) {
+    async listDirectMessages(userId, peerId, beforeId, limit) {
       const rows = db.messages.filter(
         (m) =>
+          !m.groupId &&
           ((m.from === userId && m.to === peerId) || (m.from === peerId && m.to === userId)) &&
           (!beforeId || m.id < beforeId)
       );
-      return rows.slice(-limit);
+      return rows.slice(-limit).map(pubMessage);
+    },
+
+    async listGroupMessages(groupId, beforeId, limit) {
+      const rows = db.messages.filter((m) => m.groupId === groupId && (!beforeId || m.id < beforeId));
+      return rows.slice(-limit).map(pubMessage);
     },
 
     async markRead(userId, peerId) {
@@ -222,44 +409,339 @@ function createFileStore() {
         }
       }
       if (upTo) save();
-      return { peerId, upTo };
+      return { upTo };
     },
 
+    async markGroupRead(groupId, userId) {
+      const last = db.messages.filter((m) => m.groupId === groupId).reduce((max, m) => Math.max(max, m.id), 0);
+      let rec = db.groupReads.find((r) => r.groupId === groupId && r.userId === userId);
+      if (!rec) {
+        rec = { groupId, userId, lastReadId: 0 };
+        db.groupReads.push(rec);
+      }
+      if (last > rec.lastReadId) {
+        rec.lastReadId = last;
+        save();
+      }
+      return { upTo: last };
+    },
+
+    /* ------------------------------ الجروبات ------------------------------ */
+
+    async createGroup({ name, ownerId, memberIds }) {
+      const group = {
+        id: newId(),
+        name: String(name || '').trim().slice(0, 60) || 'جروب جديد',
+        ownerId,
+        createdAt: nowISO(),
+      };
+      db.chatGroups.push(group);
+      const all = Array.from(new Set([ownerId, ...(memberIds || [])]));
+      for (const userId of all) {
+        if (!userById(userId)) continue;
+        db.groupMembers.push({ groupId: group.id, userId, joinedAt: nowISO() });
+      }
+      save();
+      return this.getGroup(group.id);
+    },
+
+    async getGroup(groupId) {
+      const g = db.chatGroups.find((x) => x.id === groupId);
+      if (!g) return null;
+      const members = db.groupMembers
+        .filter((gm) => gm.groupId === groupId)
+        .map((gm) => pubUser(userById(gm.userId)))
+        .filter(Boolean);
+      return { id: g.id, name: g.name, ownerId: g.ownerId, createdAt: g.createdAt, members };
+    },
+
+    async addGroupMembers(groupId, userIds) {
+      for (const userId of userIds || []) {
+        if (!userById(userId)) continue;
+        if (isMember(groupId, userId)) continue;
+        db.groupMembers.push({ groupId, userId, joinedAt: nowISO() });
+      }
+      save();
+      return this.getGroup(groupId);
+    },
+
+    async isGroupMember(groupId, userId) {
+      return isMember(groupId, userId);
+    },
+
+    async leaveGroup(groupId, userId) {
+      db.groupMembers = db.groupMembers.filter((gm) => !(gm.groupId === groupId && gm.userId === userId));
+      save();
+      return true;
+    },
+
+    async listGroupsForUser(userId) {
+      return db.chatGroups
+        .filter((g) => isMember(g.id, userId))
+        .map((g) => ({ id: g.id, name: g.name, ownerId: g.ownerId, createdAt: g.createdAt }));
+    },
+
+    /* ------------------------------ قائمة المحادثات ------------------------------ */
+
     async listChats(userId) {
+      const entries = [];
       const byPeer = new Map();
+      const byGroup = new Map();
+
       for (const m of db.messages) {
+        if (m.groupId) {
+          if (!isMember(m.groupId, userId)) continue;
+          let e = byGroup.get(m.groupId);
+          if (!e) {
+            e = { last: null, unread: 0 };
+            byGroup.set(m.groupId, e);
+          }
+          if (!e.last || m.id > e.last.id) e.last = m;
+          continue;
+        }
         if (m.from !== userId && m.to !== userId) continue;
         const peerId = m.from === userId ? m.to : m.from;
-        let entry = byPeer.get(peerId);
-        if (!entry) {
-          entry = { peerId, last: null, unread: 0 };
-          byPeer.set(peerId, entry);
+        let e = byPeer.get(peerId);
+        if (!e) {
+          e = { last: null, unread: 0 };
+          byPeer.set(peerId, e);
         }
-        if (!entry.last || m.id > entry.last.id) entry.last = m;
-        if (m.to === userId && !m.readAt) entry.unread += 1;
+        if (!e.last || m.id > e.last.id) e.last = m;
+        if (m.to === userId && !m.readAt) e.unread += 1;
       }
-      const chats = [];
-      for (const entry of byPeer.values()) {
-        const peer = pub(db.users.find((u) => u.id === entry.peerId));
+
+      for (const [peerId, e] of byPeer) {
+        const peer = pubUser(userById(peerId));
         if (!peer) continue;
-        chats.push({
-          peer,
-          last: {
-            id: entry.last.id,
-            from: entry.last.from,
-            body: entry.last.body,
-            at: entry.last.at,
-            readAt: entry.last.readAt,
-          },
-          unread: entry.unread,
-        });
+        entries.push(makeChatEntry({ type: 'dm', id: peerId, peer, last: e.last, unread: e.unread }));
       }
-      chats.sort((a, b) => b.last.id - a.last.id);
-      return chats.slice(0, 100);
+
+
+      for (const g of db.chatGroups) {
+        if (!isMember(g.id, userId)) continue;
+        const e = byGroup.get(g.id) || { last: null, unread: 0 };
+        const readRec = db.groupReads.find((r) => r.groupId === g.id && r.userId === userId);
+        const lastReadId = readRec ? readRec.lastReadId : 0;
+        const unread = db.messages.filter(
+          (m) => m.groupId === g.id && m.id > lastReadId && m.from !== userId
+        ).length;
+        const memberCount = db.groupMembers.filter((gm) => gm.groupId === g.id).length;
+        entries.push(
+          makeChatEntry({
+            type: 'group',
+            id: g.id,
+            group: { id: g.id, name: g.name, ownerId: g.ownerId, memberCount },
+            last: e.last,
+            unread,
+          })
+        );
+      }
+
+      const filtered = filterChatEntries(entries, db.blocks, db.hides.filter((h) => h.userId === userId), userId);
+      filtered.sort((a, b) => b.sortId - a.sortId);
+      return filtered.slice(0, 100);
     },
 
     async countUnread(userId) {
-      return db.messages.filter((m) => m.to === userId && !m.readAt).length;
+      const chats = await this.listChats(userId);
+      return chats.reduce((sum, chat) => sum + (chat.unread || 0), 0);
+    },
+
+    /* ------------------------ طلبات المراسلة ------------------------ */
+
+    async createRequest({ fromId, toId, message }) {
+      const existing = db.requests.find(
+        (r) =>
+          (r.fromId === fromId && r.toId === toId) ||
+          (r.fromId === toId && r.toId === fromId)
+      );
+      if (existing) {
+        if (existing.status === 'rejected' && existing.fromId === fromId) {
+          existing.status = 'pending';
+          existing.message = message || '';
+          existing.createdAt = nowISO();
+          existing.respondedAt = null;
+          save();
+        }
+        return { ...existing };
+      }
+      const req = {
+        id: newId(),
+        fromId,
+        toId,
+        message: String(message || '').slice(0, 300),
+        status: 'pending',
+        createdAt: nowISO(),
+        respondedAt: null,
+      };
+      db.requests.push(req);
+      save();
+      return { ...req };
+    },
+
+    async getRequestBetween(a, b) {
+      const req = db.requests.find(
+        (r) => (r.fromId === a && r.toId === b) || (r.fromId === b && r.toId === a)
+      );
+      return req ? { ...req } : null;
+    },
+
+    async getRequestById(id) {
+      const req = db.requests.find((r) => r.id === id);
+      return req ? { ...req } : null;
+    },
+
+    async respondRequest(id, userId, accept) {
+      const req = db.requests.find((r) => r.id === id && r.toId === userId && r.status === 'pending');
+      if (!req) return null;
+      req.status = accept ? 'accepted' : 'rejected';
+      req.respondedAt = nowISO();
+      save();
+      return { ...req };
+    },
+
+    async listRequests(userId) {
+      const incoming = db.requests
+        .filter((r) => r.toId === userId && r.status === 'pending')
+        .map((r) => ({
+          id: r.id,
+          message: r.message || '',
+          at: r.createdAt,
+          user: pubUser(userById(r.fromId)),
+        }))
+        .filter((r) => r.user);
+      const outgoing = db.requests
+        .filter((r) => r.fromId === userId && r.status !== 'accepted')
+        .map((r) => ({
+          id: r.id,
+          status: r.status,
+          at: r.createdAt,
+          user: pubUser(userById(r.toId)),
+        }))
+        .filter((r) => r.user);
+      return { incoming, outgoing };
+    },
+
+    async canMessage(a, b) {
+      const blocked = db.blocks.some(
+        (x) => (x.blockerId === a && x.blockedId === b) || (x.blockerId === b && x.blockedId === a)
+      );
+      if (blocked) return false;
+      const anyMessage = db.messages.some(
+        (m) => !m.groupId && ((m.from === a && m.to === b) || (m.from === b && m.to === a))
+      );
+      if (anyMessage) return true;
+      const req = await this.getRequestBetween(a, b);
+      return !!(req && req.status === 'accepted');
+    },
+
+    /* ------------------------ الحظر والإخفاء ------------------------ */
+
+    async blockUser(blockerId, blockedId) {
+      if (!db.blocks.some((b) => b.blockerId === blockerId && b.blockedId === blockedId)) {
+        db.blocks.push({ blockerId, blockedId, createdAt: nowISO() });
+        save();
+      }
+      return true;
+    },
+
+    async unblockUser(blockerId, blockedId) {
+      db.blocks = db.blocks.filter((b) => !(b.blockerId === blockerId && b.blockedId === blockedId));
+      save();
+      return true;
+    },
+
+    async blockState(a, b) {
+      return {
+        iBlocked: db.blocks.some((x) => x.blockerId === a && x.blockedId === b),
+        blockedMe: db.blocks.some((x) => x.blockerId === b && x.blockedId === a),
+      };
+    },
+
+    async listBlocks(userId) {
+      return db.blocks
+        .filter((b) => b.blockerId === userId)
+        .map((b) => pubUser(userById(b.blockedId)))
+        .filter(Boolean);
+    },
+
+    async hideChat(userId, peerId, upToId) {
+      let rec = db.hides.find((h) => h.userId === userId && h.peerId === peerId);
+      if (!rec) {
+        rec = { userId, peerId, upToId: 0 };
+        db.hides.push(rec);
+      }
+      if (upToId > rec.upToId) rec.upToId = upToId;
+      save();
+      return true;
+    },
+
+    async getHides(userId) {
+      return db.hides.filter((h) => h.userId === userId).map((h) => ({ ...h }));
+    },
+
+    async getBlocks(userId) {
+      return db.blocks.map((b) => ({ ...b }));
+    },
+
+    /* ------------------------ حذف رسالة ------------------------ */
+
+    async getMessage(id) {
+      const m = db.messages.find((x) => x.id === Number(id));
+      return m ? pubMessage(m) : null;
+    },
+
+    async deleteMessage(id, userId) {
+      const m = db.messages.find((x) => x.id === Number(id));
+      if (!m) return null;
+      if (m.from !== userId) return { error: 'not_owner' };
+      m.deletedAt = nowISO();
+      m.body = '';
+      m.mediaId = null;
+      save();
+      return pubMessage(m);
+    },
+
+    /* ------------------------------ الميديا ------------------------------ */
+
+    async saveMedia({ ownerId, scopeKey, mime, size, width, height, duration, buffer }) {
+      const meta = {
+        id: newId(),
+        ownerId,
+        scopeKey,
+        mime,
+        size: buffer.length,
+        width: width || null,
+        height: height || null,
+        duration: duration || null,
+        createdAt: nowISO(),
+      };
+      fs.mkdirSync(mediaDir, { recursive: true });
+      fs.writeFileSync(path.join(mediaDir, meta.id), buffer);
+      db.media.push(meta);
+      save();
+      return { id: meta.id, mime: meta.mime, size: meta.size, width: meta.width, height: meta.height, duration: meta.duration };
+    },
+
+    async getMediaMeta(ids) {
+      const map = {};
+      for (const m of db.media) {
+        if (ids.includes(m.id)) {
+          map[m.id] = { id: m.id, mime: m.mime, size: m.size, width: m.width, height: m.height, duration: m.duration };
+        }
+      }
+      return map;
+    },
+
+    async getMedia(id) {
+      const meta = db.media.find((m) => m.id === id);
+      if (!meta) return null;
+      try {
+        const buffer = fs.readFileSync(path.join(mediaDir, meta.id));
+        return { meta, buffer };
+      } catch {
+        return null;
+      }
     },
   };
 }
@@ -288,16 +770,45 @@ function createPostgresStore(connectionString) {
   pool.on('error', (err) => console.error('[pg] خطأ في الاتصال:', err.message));
 
   const q = (text, params) => pool.query(text, params);
-  const pub = (row) =>
-    row ? { id: row.id, username: row.username, displayName: row.display_name || row.username } : null;
+
+  const pubUserRow = (row) =>
+    row
+      ? {
+          id: row.id,
+          username: row.username,
+          displayName: row.display_name || row.username,
+          bio: row.bio || '',
+          avatar: row.avatar_id || null,
+        }
+      : null;
+
+  const iso = (value) => (value instanceof Date ? value.toISOString() : value || null);
+
   const toMsg = (row) => ({
     id: Number(row.id),
     from: row.sender_id,
-    to: row.recipient_id,
-    body: row.body,
-    at: row.created_at instanceof Date ? row.created_at.toISOString() : row.created_at,
-    readAt: row.read_at ? (row.read_at instanceof Date ? row.read_at.toISOString() : row.read_at) : null,
+    to: row.recipient_id || null,
+    groupId: row.group_id || null,
+    kind: row.deleted_at ? 'deleted' : row.kind || 'text',
+    body: row.deleted_at ? '' : row.body || '',
+    mediaId: row.deleted_at ? null : row.media_id || null,
+    at: iso(row.created_at),
+    readAt: iso(row.read_at),
+    deleted: !!row.deleted_at,
   });
+
+  const mapReq = (row) =>
+    row
+      ? {
+          id: row.id,
+          fromId: row.from_id,
+          toId: row.to_id,
+          message: row.message || '',
+          status: row.status,
+          createdAt: iso(row.created_at),
+          respondedAt: iso(row.responded_at),
+        }
+      : null;
 
   return {
     kind: 'postgres',
@@ -321,7 +832,7 @@ function createPostgresStore(connectionString) {
         CREATE TABLE IF NOT EXISTS messages (
           id BIGSERIAL PRIMARY KEY,
           sender_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
-          recipient_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+          recipient_id TEXT REFERENCES users(id) ON DELETE CASCADE,
           body TEXT NOT NULL,
           created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
           read_at TIMESTAMPTZ
@@ -329,6 +840,73 @@ function createPostgresStore(connectionString) {
         CREATE INDEX IF NOT EXISTS messages_sender_idx ON messages (sender_id, id DESC);
         CREATE INDEX IF NOT EXISTS messages_recipient_idx ON messages (recipient_id, id DESC);
         CREATE INDEX IF NOT EXISTS messages_unread_idx ON messages (recipient_id) WHERE read_at IS NULL;
+
+        ALTER TABLE users ADD COLUMN IF NOT EXISTS bio TEXT;
+        ALTER TABLE users ADD COLUMN IF NOT EXISTS avatar_id TEXT;
+        ALTER TABLE messages ADD COLUMN IF NOT EXISTS group_id TEXT;
+        ALTER TABLE messages ADD COLUMN IF NOT EXISTS kind TEXT NOT NULL DEFAULT 'text';
+        ALTER TABLE messages ADD COLUMN IF NOT EXISTS media_id TEXT;
+        ALTER TABLE messages ALTER COLUMN recipient_id DROP NOT NULL;
+
+        CREATE TABLE IF NOT EXISTS chat_groups (
+          id TEXT PRIMARY KEY,
+          name TEXT NOT NULL,
+          owner_id TEXT NOT NULL,
+          created_at TIMESTAMPTZ NOT NULL DEFAULT now()
+        );
+        CREATE TABLE IF NOT EXISTS group_members (
+          group_id TEXT NOT NULL,
+          user_id TEXT NOT NULL,
+          joined_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+          PRIMARY KEY (group_id, user_id)
+        );
+        CREATE TABLE IF NOT EXISTS group_reads (
+          group_id TEXT NOT NULL,
+          user_id TEXT NOT NULL,
+          last_read_id BIGINT NOT NULL DEFAULT 0,
+          PRIMARY KEY (group_id, user_id)
+        );
+        CREATE TABLE IF NOT EXISTS media (
+          id TEXT PRIMARY KEY,
+          owner_id TEXT NOT NULL,
+          scope_key TEXT NOT NULL,
+          mime TEXT NOT NULL,
+          byte_size INTEGER NOT NULL,
+          width INTEGER,
+          height INTEGER,
+          duration INTEGER,
+          bytes BYTEA NOT NULL,
+          created_at TIMESTAMPTZ NOT NULL DEFAULT now()
+        );
+        CREATE INDEX IF NOT EXISTS messages_group_idx ON messages (group_id, id DESC);
+        CREATE INDEX IF NOT EXISTS group_members_user_idx ON group_members (user_id);
+
+        ALTER TABLE messages ADD COLUMN IF NOT EXISTS deleted_at TIMESTAMPTZ;
+
+        CREATE TABLE IF NOT EXISTS dm_requests (
+          id TEXT PRIMARY KEY,
+          from_id TEXT NOT NULL,
+          to_id TEXT NOT NULL,
+          message TEXT,
+          status TEXT NOT NULL DEFAULT 'pending',
+          created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+          responded_at TIMESTAMPTZ
+        );
+        CREATE UNIQUE INDEX IF NOT EXISTS dm_requests_pair_idx ON dm_requests (from_id, to_id);
+
+        CREATE TABLE IF NOT EXISTS blocks (
+          blocker_id TEXT NOT NULL,
+          blocked_id TEXT NOT NULL,
+          created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+          PRIMARY KEY (blocker_id, blocked_id)
+        );
+
+        CREATE TABLE IF NOT EXISTS chat_hides (
+          user_id TEXT NOT NULL,
+          peer_id TEXT NOT NULL,
+          up_to_id BIGINT NOT NULL DEFAULT 0,
+          PRIMARY KEY (user_id, peer_id)
+        );
       `);
       console.log('[pg] الجداول جاهزة');
     },
@@ -337,32 +915,29 @@ function createPostgresStore(connectionString) {
       await pool.end();
     },
 
+    /* ------------------------------ المستخدمون ------------------------------ */
+
     async createUser({ username, displayName, passHash }) {
       const key = usernameKey(username);
-      try {
-        const res = await q(
-          `INSERT INTO users (id, username, username_key, display_name, pass_hash)
-           VALUES ($1, $2, $3, $4, $5)
-           ON CONFLICT (username_key) DO NOTHING
-           RETURNING *`,
-          [newId(), normalizeUsername(username), key, (displayName || '').trim() || normalizeUsername(username), passHash]
-        );
-        return res.rows[0] ? pub(res.rows[0]) : null;
-      } catch (err) {
-        console.error('[pg] createUser:', err.message);
-        throw err;
-      }
+      const res = await q(
+        `INSERT INTO users (id, username, username_key, display_name, pass_hash)
+         VALUES ($1, $2, $3, $4, $5)
+         ON CONFLICT (username_key) DO NOTHING
+         RETURNING *`,
+        [newId(), normalizeUsername(username), key, (displayName || '').trim() || normalizeUsername(username), passHash]
+      );
+      return res.rows[0] ? pubUserRow(res.rows[0]) : null;
     },
 
     async findUserByKey(key) {
       const res = await q('SELECT * FROM users WHERE username_key = $1', [key]);
       const row = res.rows[0];
-      return row ? { ...pub(row), passHash: row.pass_hash } : null;
+      return row ? { ...pubUserRow(row), passHash: row.pass_hash } : null;
     },
 
     async findUserById(id) {
       const res = await q('SELECT * FROM users WHERE id = $1', [id]);
-      return pub(res.rows[0]);
+      return pubUserRow(res.rows[0]);
     },
 
     async searchUsers(query, excludeId, limit = 12) {
@@ -376,8 +951,23 @@ function createPostgresStore(connectionString) {
          LIMIT $5`,
         [`%${term}%`, excludeId, term, `${term}%`, limit]
       );
-      return res.rows.map(pub);
+      return res.rows.map(pubUserRow);
     },
+
+    async updateProfile(userId, { bio }) {
+      const res = await q('UPDATE users SET bio = $2 WHERE id = $1 RETURNING *', [
+        userId,
+        String(bio || '').slice(0, MAX_BIO),
+      ]);
+      return pubUserRow(res.rows[0]);
+    },
+
+    async setAvatar(userId, mediaId) {
+      const res = await q('UPDATE users SET avatar_id = $2 WHERE id = $1 RETURNING *', [userId, mediaId]);
+      return pubUserRow(res.rows[0]);
+    },
+
+    /* ------------------------------ الجلسات ------------------------------ */
 
     async createSession(tokenHash, userId) {
       await q('INSERT INTO sessions (token_hash, user_id) VALUES ($1, $2)', [tokenHash, userId]);
@@ -393,17 +983,37 @@ function createPostgresStore(connectionString) {
       await q('DELETE FROM sessions WHERE token_hash = $1', [tokenHash]);
     },
 
-    async createMessage({ senderId, recipientId, body }) {
+    /* ------------------------------ الرسايل ------------------------------ */
+
+    async createMessage({ senderId, recipientId, groupId, kind, body, mediaId }) {
       const res = await q(
-        `INSERT INTO messages (sender_id, recipient_id, body) VALUES ($1, $2, $3) RETURNING *`,
-        [senderId, recipientId, body]
+        `INSERT INTO messages (sender_id, recipient_id, group_id, kind, body, media_id)
+         VALUES ($1, $2, $3, $4, $5, $6) RETURNING *`,
+        [senderId, recipientId || null, groupId || null, kind || 'text', body || '', mediaId || null]
       );
       return toMsg(res.rows[0]);
     },
 
-    async listMessages(userId, peerId, beforeId, limit) {
+    async listDirectMessages(userId, peerId, beforeId, limit) {
       const params = [userId, peerId];
-      let where = '((sender_id = $1 AND recipient_id = $2) OR (sender_id = $2 AND recipient_id = $1))';
+      let where = 'group_id IS NULL AND ((sender_id = $1 AND recipient_id = $2) OR (sender_id = $2 AND recipient_id = $1))';
+      if (beforeId) {
+        params.push(beforeId);
+        where += ` AND id < $${params.length}`;
+      }
+      params.push(limit);
+      const res = await q(
+        `SELECT * FROM (
+           SELECT * FROM messages WHERE ${where} ORDER BY id DESC LIMIT $${params.length}
+         ) t ORDER BY id ASC`,
+        params
+      );
+      return res.rows.map(toMsg);
+    },
+
+    async listGroupMessages(groupId, beforeId, limit) {
+      const params = [groupId];
+      let where = 'group_id = $1';
       if (beforeId) {
         params.push(beforeId);
         where += ` AND id < $${params.length}`;
@@ -421,32 +1031,122 @@ function createPostgresStore(connectionString) {
     async markRead(userId, peerId) {
       const res = await q(
         `UPDATE messages SET read_at = now()
-         WHERE recipient_id = $1 AND sender_id = $2 AND read_at IS NULL
+         WHERE recipient_id = $1 AND sender_id = $2 AND read_at IS NULL AND group_id IS NULL
          RETURNING id`,
         [userId, peerId]
       );
       let upTo = 0;
       for (const row of res.rows) upTo = Math.max(upTo, Number(row.id));
-      return { peerId, upTo };
+      return { upTo };
     },
 
-    async listChats(userId) {
+    async markGroupRead(groupId, userId) {
       const res = await q(
+        `INSERT INTO group_reads (group_id, user_id, last_read_id)
+         VALUES ($1, $2, coalesce((SELECT max(id) FROM messages WHERE group_id = $1), 0))
+         ON CONFLICT (group_id, user_id) DO UPDATE
+           SET last_read_id = GREATEST(group_reads.last_read_id, EXCLUDED.last_read_id)
+         RETURNING last_read_id`,
+        [groupId, userId]
+      );
+      return { upTo: Number(res.rows[0] ? res.rows[0].last_read_id : 0) };
+    },
+
+    /* ------------------------------ الجروبات ------------------------------ */
+
+    async createGroup({ name, ownerId, memberIds }) {
+      const id = newId();
+      const cleanName = String(name || '').trim().slice(0, 60) || 'جروب جديد';
+      await q('INSERT INTO chat_groups (id, name, owner_id) VALUES ($1, $2, $3)', [id, cleanName, ownerId]);
+      const all = Array.from(new Set([ownerId, ...(memberIds || [])]));
+      for (const userId of all) {
+        await q(
+          `INSERT INTO group_members (group_id, user_id)
+           SELECT $1, $2 WHERE EXISTS (SELECT 1 FROM users WHERE id = $2)
+           ON CONFLICT DO NOTHING`,
+          [id, userId]
+        );
+      }
+      return this.getGroup(id);
+    },
+
+    async getGroup(groupId) {
+      const res = await q('SELECT * FROM chat_groups WHERE id = $1', [groupId]);
+      const row = res.rows[0];
+      if (!row) return null;
+      const members = await q(
+        `SELECT u.* FROM group_members gm JOIN users u ON u.id = gm.user_id
+         WHERE gm.group_id = $1 ORDER BY gm.joined_at ASC`,
+        [groupId]
+      );
+      return {
+        id: row.id,
+        name: row.name,
+        ownerId: row.owner_id,
+        createdAt: row.created_at instanceof Date ? row.created_at.toISOString() : row.created_at,
+        members: members.rows.map(pubUserRow),
+      };
+    },
+
+    async addGroupMembers(groupId, userIds) {
+      for (const userId of userIds || []) {
+        await q(
+          `INSERT INTO group_members (group_id, user_id)
+           SELECT $1, $2 WHERE EXISTS (SELECT 1 FROM users WHERE id = $2)
+           ON CONFLICT DO NOTHING`,
+          [groupId, userId]
+        );
+      }
+      return this.getGroup(groupId);
+    },
+
+    async isGroupMember(groupId, userId) {
+      const res = await q('SELECT 1 FROM group_members WHERE group_id = $1 AND user_id = $2', [groupId, userId]);
+      return res.rows.length > 0;
+    },
+
+    async leaveGroup(groupId, userId) {
+      await q('DELETE FROM group_members WHERE group_id = $1 AND user_id = $2', [groupId, userId]);
+      return true;
+    },
+
+    async listGroupsForUser(userId) {
+      const res = await q(
+        `SELECT g.* FROM chat_groups g JOIN group_members gm ON gm.group_id = g.id
+         WHERE gm.user_id = $1 ORDER BY g.created_at DESC`,
+        [userId]
+      );
+      return res.rows.map((row) => ({
+        id: row.id,
+        name: row.name,
+        ownerId: row.owner_id,
+        createdAt: row.created_at instanceof Date ? row.created_at.toISOString() : row.created_at,
+      }));
+    },
+
+    /* ------------------------------ قائمة المحادثات ------------------------------ */
+
+    async listChats(userId) {
+      const entries = [];
+
+      const dms = await q(
         `WITH conv AS (
            SELECT CASE WHEN sender_id = $1 THEN recipient_id ELSE sender_id END AS peer_id,
-                  id, sender_id, body, created_at, read_at
+                  id, sender_id, body, kind, created_at, read_at, deleted_at
            FROM messages
-           WHERE sender_id = $1 OR recipient_id = $1
+           WHERE (sender_id = $1 OR recipient_id = $1) AND group_id IS NULL
          ),
          last AS (
-           SELECT DISTINCT ON (peer_id) peer_id, id, sender_id, body, created_at, read_at
+           SELECT DISTINCT ON (peer_id) peer_id, id, sender_id, body, kind, created_at, read_at, deleted_at
            FROM conv ORDER BY peer_id, id DESC
          ),
          unread AS (
            SELECT sender_id AS peer_id, count(*)::int AS n
-           FROM messages WHERE recipient_id = $1 AND read_at IS NULL GROUP BY sender_id
+           FROM messages
+           WHERE recipient_id = $1 AND read_at IS NULL AND group_id IS NULL
+           GROUP BY sender_id
          )
-         SELECT l.*, u.username, u.display_name, coalesce(un.n, 0) AS unread
+         SELECT l.*, u.username, u.display_name, u.bio, u.avatar_id, coalesce(un.n, 0) AS unread
          FROM last l
          JOIN users u ON u.id = l.peer_id
          LEFT JOIN unread un ON un.peer_id = l.peer_id
@@ -454,22 +1154,294 @@ function createPostgresStore(connectionString) {
          LIMIT 100`,
         [userId]
       );
-      return res.rows.map((row) => ({
-        peer: { id: row.peer_id, username: row.username, displayName: row.display_name || row.username },
-        last: {
-          id: Number(row.id),
-          from: row.sender_id,
-          body: row.body,
-          at: row.created_at instanceof Date ? row.created_at.toISOString() : row.created_at,
-          readAt: row.read_at ? (row.read_at instanceof Date ? row.read_at.toISOString() : row.read_at) : null,
-        },
-        unread: row.unread,
-      }));
+
+      for (const row of dms.rows) {
+        entries.push(
+          makeChatEntry({
+            type: 'dm',
+            id: row.peer_id,
+            peer: pubUserRow(row),
+            last: {
+              id: Number(row.id),
+              from: row.sender_id,
+              kind: row.deleted_at ? 'deleted' : row.kind,
+              body: row.body,
+              at: row.created_at instanceof Date ? row.created_at.toISOString() : row.created_at,
+              readAt: row.read_at ? (row.read_at instanceof Date ? row.read_at.toISOString() : row.read_at) : null,
+            },
+            unread: row.unread,
+          })
+        );
+      }
+
+      const groups = await q(
+        `SELECT g.id, g.name, g.owner_id,
+                lm.id AS last_id, lm.sender_id AS last_from, lm.body AS last_body,
+                lm.kind AS last_kind, lm.created_at AS last_at, lm.deleted_at AS last_deleted,
+                (SELECT count(*)::int FROM messages m2
+                  WHERE m2.group_id = g.id AND m2.id > coalesce(gr.last_read_id, 0)
+                    AND m2.sender_id <> $1) AS unread,
+                (SELECT count(*)::int FROM group_members gm2 WHERE gm2.group_id = g.id) AS member_count
+         FROM chat_groups g
+         JOIN group_members gm ON gm.group_id = g.id AND gm.user_id = $1
+         LEFT JOIN group_reads gr ON gr.group_id = g.id AND gr.user_id = $1
+         LEFT JOIN LATERAL (
+           SELECT * FROM messages m3 WHERE m3.group_id = g.id ORDER BY m3.id DESC LIMIT 1
+         ) lm ON true`,
+        [userId]
+      );
+
+      for (const row of groups.rows) {
+        entries.push(
+          makeChatEntry({
+            type: 'group',
+            id: row.id,
+            group: { id: row.id, name: row.name, ownerId: row.owner_id, memberCount: row.member_count },
+            last: row.last_id
+              ? {
+                  id: Number(row.last_id),
+                  from: row.last_from,
+                  kind: row.last_deleted ? 'deleted' : row.last_kind,
+                  body: row.last_body,
+                  at: row.last_at instanceof Date ? row.last_at.toISOString() : row.last_at,
+                  readAt: null,
+                }
+              : null,
+            unread: row.unread,
+          })
+        );
+      }
+
+      const blocks = await this.getBlocks(userId);
+      const hides = await this.getHides(userId);
+      const filtered = filterChatEntries(entries, blocks, hides, userId);
+      filtered.sort((a, b) => b.sortId - a.sortId);
+      return filtered.slice(0, 100);
     },
 
     async countUnread(userId) {
-      const res = await q('SELECT count(*)::int AS n FROM messages WHERE recipient_id = $1 AND read_at IS NULL', [userId]);
-      return res.rows[0].n;
+      const chats = await this.listChats(userId);
+      return chats.reduce((sum, chat) => sum + (chat.unread || 0), 0);
+    },
+
+    /* ------------------------ طلبات المراسلة ------------------------ */
+
+    async createRequest({ fromId, toId, message }) {
+      const existing = await this.getRequestBetween(fromId, toId);
+      if (existing) {
+        if (existing.status === 'rejected' && existing.fromId === fromId) {
+          const res = await q(
+            `UPDATE dm_requests SET status = 'pending', message = $2, created_at = now(), responded_at = NULL
+             WHERE id = $1 RETURNING *`,
+            [existing.id, String(message || '').slice(0, 300)]
+          );
+          return mapReq(res.rows[0]);
+        }
+        return existing;
+      }
+      const res = await q(
+        `INSERT INTO dm_requests (id, from_id, to_id, message) VALUES ($1, $2, $3, $4) RETURNING *`,
+        [newId(), fromId, toId, String(message || '').slice(0, 300)]
+      );
+      return mapReq(res.rows[0]);
+    },
+
+    async getRequestBetween(a, b) {
+      const res = await q(
+        `SELECT * FROM dm_requests
+         WHERE (from_id = $1 AND to_id = $2) OR (from_id = $2 AND to_id = $1)
+         ORDER BY created_at DESC LIMIT 1`,
+        [a, b]
+      );
+      return mapReq(res.rows[0]);
+    },
+
+    async getRequestById(id) {
+      const res = await q('SELECT * FROM dm_requests WHERE id = $1', [id]);
+      return mapReq(res.rows[0]);
+    },
+
+    async respondRequest(id, userId, accept) {
+      const res = await q(
+        `UPDATE dm_requests SET status = $3, responded_at = now()
+         WHERE id = $1 AND to_id = $2 AND status = 'pending' RETURNING *`,
+        [id, userId, accept ? 'accepted' : 'rejected']
+      );
+      return mapReq(res.rows[0]);
+    },
+
+    async listRequests(userId) {
+      const incoming = await q(
+        `SELECT r.*, u.username, u.display_name, u.bio, u.avatar_id
+         FROM dm_requests r JOIN users u ON u.id = r.from_id
+         WHERE r.to_id = $1 AND r.status = 'pending'
+         ORDER BY r.created_at DESC LIMIT 50`,
+        [userId]
+      );
+      const outgoing = await q(
+        `SELECT r.*, u.username, u.display_name, u.bio, u.avatar_id
+         FROM dm_requests r JOIN users u ON u.id = r.to_id
+         WHERE r.from_id = $1 AND r.status <> 'accepted'
+         ORDER BY r.created_at DESC LIMIT 50`,
+        [userId]
+      );
+      return {
+        incoming: incoming.rows.map((row) => ({
+          id: row.id,
+          message: row.message || '',
+          at: iso(row.created_at),
+          user: pubUserRow(row),
+        })),
+        outgoing: outgoing.rows.map((row) => ({
+          id: row.id,
+          status: row.status,
+          at: iso(row.created_at),
+          user: pubUserRow(row),
+        })),
+      };
+    },
+
+    async canMessage(a, b) {
+      const blocked = await q(
+        `SELECT 1 FROM blocks
+         WHERE (blocker_id = $1 AND blocked_id = $2) OR (blocker_id = $2 AND blocked_id = $1) LIMIT 1`,
+        [a, b]
+      );
+      if (blocked.rows.length) return false;
+      const msgs = await q(
+        `SELECT 1 FROM messages
+         WHERE group_id IS NULL AND ((sender_id = $1 AND recipient_id = $2) OR (sender_id = $2 AND recipient_id = $1))
+         LIMIT 1`,
+        [a, b]
+      );
+      if (msgs.rows.length) return true;
+      const req = await this.getRequestBetween(a, b);
+      return !!(req && req.status === 'accepted');
+    },
+
+    /* ------------------------ الحظر والإخفاء ------------------------ */
+
+    async blockUser(blockerId, blockedId) {
+      await q(
+        'INSERT INTO blocks (blocker_id, blocked_id) VALUES ($1, $2) ON CONFLICT DO NOTHING',
+        [blockerId, blockedId]
+      );
+      return true;
+    },
+
+    async unblockUser(blockerId, blockedId) {
+      await q('DELETE FROM blocks WHERE blocker_id = $1 AND blocked_id = $2', [blockerId, blockedId]);
+      return true;
+    },
+
+    async blockState(a, b) {
+      const res = await q(
+        `SELECT blocker_id, blocked_id FROM blocks
+         WHERE (blocker_id = $1 AND blocked_id = $2) OR (blocker_id = $2 AND blocked_id = $1)`,
+        [a, b]
+      );
+      let iBlocked = false;
+      let blockedMe = false;
+      for (const row of res.rows) {
+        if (row.blocker_id === a) iBlocked = true;
+        if (row.blocker_id === b) blockedMe = true;
+      }
+      return { iBlocked, blockedMe };
+    },
+
+    async listBlocks(userId) {
+      const res = await q(
+        `SELECT u.* FROM blocks b JOIN users u ON u.id = b.blocked_id
+         WHERE b.blocker_id = $1 ORDER BY b.created_at DESC`,
+        [userId]
+      );
+      return res.rows.map(pubUserRow);
+    },
+
+    async hideChat(userId, peerId, upToId) {
+      await q(
+        `INSERT INTO chat_hides (user_id, peer_id, up_to_id) VALUES ($1, $2, $3)
+         ON CONFLICT (user_id, peer_id) DO UPDATE SET up_to_id = GREATEST(chat_hides.up_to_id, EXCLUDED.up_to_id)`,
+        [userId, peerId, upToId]
+      );
+      return true;
+    },
+
+    async getHides(userId) {
+      const res = await q('SELECT user_id, peer_id, up_to_id FROM chat_hides WHERE user_id = $1', [userId]);
+      return res.rows.map((row) => ({ userId: row.user_id, peerId: row.peer_id, upToId: Number(row.up_to_id) }));
+    },
+
+    async getBlocks(userId) {
+      const res = await q('SELECT blocker_id, blocked_id FROM blocks');
+      return res.rows.map((row) => ({ blockerId: row.blocker_id, blockedId: row.blocked_id }));
+    },
+
+    /* ------------------------ حذف رسالة ------------------------ */
+
+    async getMessage(id) {
+      const res = await q('SELECT * FROM messages WHERE id = $1', [id]);
+      return res.rows[0] ? toMsg(res.rows[0]) : null;
+    },
+
+    async deleteMessage(id, userId) {
+      const existing = await this.getMessage(id);
+      if (!existing) return null;
+      if (existing.from !== userId) return { error: 'not_owner' };
+      const res = await q(
+        `UPDATE messages SET deleted_at = now(), body = '', media_id = NULL
+         WHERE id = $1 AND sender_id = $2 RETURNING *`,
+        [id, userId]
+      );
+      return res.rows[0] ? toMsg(res.rows[0]) : null;
+    },
+
+    /* ------------------------------ الميديا ------------------------------ */
+
+    async saveMedia({ ownerId, scopeKey, mime, size, width, height, duration, buffer }) {
+      const id = newId();
+      await q(
+        `INSERT INTO media (id, owner_id, scope_key, mime, byte_size, width, height, duration, bytes)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)`,
+        [id, ownerId, scopeKey, mime, buffer.length, width || null, height || null, duration || null, buffer]
+      );
+      return { id, mime, size: buffer.length, width: width || null, height: height || null, duration: duration || null };
+    },
+
+    async getMediaMeta(ids) {
+      if (!ids.length) return {};
+      const res = await q('SELECT id, mime, byte_size, width, height, duration FROM media WHERE id = ANY($1)', [ids]);
+      const map = {};
+      for (const row of res.rows) {
+        map[row.id] = {
+          id: row.id,
+          mime: row.mime,
+          size: row.byte_size,
+          width: row.width,
+          height: row.height,
+          duration: row.duration,
+        };
+      }
+      return map;
+    },
+
+    async getMedia(id) {
+      const res = await q('SELECT * FROM media WHERE id = $1', [id]);
+      const row = res.rows[0];
+      if (!row) return null;
+      return {
+        meta: {
+          id: row.id,
+          ownerId: row.owner_id,
+          scopeKey: row.scope_key,
+          mime: row.mime,
+          size: row.byte_size,
+          width: row.width,
+          height: row.height,
+          duration: row.duration,
+        },
+        buffer: row.bytes,
+      };
     },
   };
 }
@@ -487,7 +1459,6 @@ const MIME = {
   '.json': 'application/json; charset=utf-8',
   '.webmanifest': 'application/manifest+json; charset=utf-8',
   '.png': 'image/png',
-  '.svg': 'image/svg+xml',
 };
 
 const SECURITY_HEADERS = {
@@ -495,8 +1466,8 @@ const SECURITY_HEADERS = {
   'Referrer-Policy': 'no-referrer',
   'X-Frame-Options': 'DENY',
   'Content-Security-Policy':
-    "default-src 'self'; img-src 'self' data:; style-src 'self'; script-src 'self'; " +
-    "connect-src 'self'; manifest-src 'self'; base-uri 'none'; form-action 'self'; frame-ancestors 'none'",
+    "default-src 'self'; img-src 'self' data: blob:; media-src 'self' blob:; style-src 'self'; " +
+    "script-src 'self'; connect-src 'self'; manifest-src 'self'; base-uri 'none'; form-action 'self'; frame-ancestors 'none'",
 };
 
 function sendJSON(res, status, obj) {
@@ -526,29 +1497,32 @@ function sendBuffer(res, status, buf, type, cache = 'public, max-age=86400') {
   res.end(buf);
 }
 
-function readBody(req, limit = 64 * 1024) {
+function readRawBody(req, limit) {
   return new Promise((resolve, reject) => {
     let size = 0;
     const chunks = [];
     req.on('data', (chunk) => {
       size += chunk.length;
       if (size > limit) {
-        reject(new Error('too_large'));
+        reject(Object.assign(new Error('too_large'), { code: 'too_large' }));
         req.destroy();
         return;
       }
       chunks.push(chunk);
     });
-    req.on('end', () => {
-      if (!chunks.length) return resolve({});
-      try {
-        resolve(JSON.parse(Buffer.concat(chunks).toString('utf8')));
-      } catch {
-        reject(new Error('bad_json'));
-      }
-    });
+    req.on('end', () => resolve(Buffer.concat(chunks)));
     req.on('error', reject);
   });
+}
+
+async function readBody(req, limit = 64 * 1024) {
+  const buf = await readRawBody(req, limit);
+  if (!buf.length) return {};
+  try {
+    return JSON.parse(buf.toString('utf8'));
+  } catch {
+    throw Object.assign(new Error('bad_json'), { code: 'bad_json' });
+  }
 }
 
 function parseCookies(req) {
@@ -570,19 +1544,13 @@ function isHttps(req) {
 }
 
 function sessionCookie(req, value, maxAgeSeconds) {
-  const bits = [
-    `sid=${value}`,
-    'Path=/',
-    'HttpOnly',
-    'SameSite=Lax',
-    `Max-Age=${maxAgeSeconds}`,
-  ];
+  const bits = [`sid=${value}`, 'Path=/', 'HttpOnly', 'SameSite=Lax', `Max-Age=${maxAgeSeconds}`];
   if (isHttps(req)) bits.push('Secure');
   return bits.join('; ');
 }
 
 /* ------------------------------------------------------------------ */
-/* تحديد المحاولات (حماية بسيطة من التخمين)                             */
+/* تحديد المحاولات                                                     */
 /* ------------------------------------------------------------------ */
 
 const attempts = new Map();
@@ -608,7 +1576,7 @@ setInterval(() => {
 }, 60000).unref();
 
 /* ------------------------------------------------------------------ */
-/* البث اللحظي (Server-Sent Events) + الحضور                            */
+/* البث اللحظي (SSE) + الحضور                                          */
 /* ------------------------------------------------------------------ */
 
 const clients = new Map(); // userId -> Set<res>
@@ -631,10 +1599,25 @@ function isOnline(userId) {
   return !!(set && set.size);
 }
 
+async function pushToGroupMembers(groupId, payload, exceptUserId) {
+  try {
+    const group = await store.getGroup(groupId);
+    if (!group) return;
+    for (const member of group.members) {
+      if (exceptUserId && member.id === exceptUserId) continue;
+      pushTo(member.id, payload);
+    }
+  } catch (err) {
+    console.error('[group push]', err.message);
+  }
+}
+
 async function broadcastPresence(userId, online) {
   try {
     const chats = await store.listChats(userId);
-    for (const chat of chats) pushTo(chat.peer.id, { type: 'presence', userId, online });
+    for (const chat of chats) {
+      if (chat.type === 'dm' && chat.peer) pushTo(chat.peer.id, { type: 'presence', userId, online });
+    }
   } catch (err) {
     console.error('[presence]', err.message);
   }
@@ -697,6 +1680,44 @@ async function currentUser(req) {
 
 const appState = { startedAt: nowISO() };
 
+function isImageMime(mime) {
+  return mime.startsWith('image/');
+}
+
+async function relationBetween(meId, otherId) {
+  if (meId === otherId) return { status: 'self', canMessage: false };
+  const block = await store.blockState(meId, otherId);
+  if (block.iBlocked) return { status: 'blocked_by_me', canMessage: false };
+  if (block.blockedMe) return { status: 'blocked_me', canMessage: false };
+  if (await store.canMessage(meId, otherId)) return { status: 'can_message', canMessage: true };
+  const req = await store.getRequestBetween(meId, otherId);
+  if (req && req.status === 'pending') {
+    return {
+      status: req.fromId === meId ? 'pending_out' : 'pending_in',
+      requestId: req.id,
+      canMessage: false,
+    };
+  }
+  if (req && req.status === 'rejected') {
+    return {
+      status: req.fromId === meId ? 'rejected_out' : 'rejected_in',
+      requestId: req.id,
+      canMessage: false,
+    };
+  }
+  return { status: 'none', canMessage: false };
+}
+
+async function attachMediaMeta(messages) {
+  const ids = Array.from(new Set(messages.filter((m) => m.mediaId).map((m) => m.mediaId)));
+  if (!ids.length) return messages;
+  const metas = await store.getMediaMeta(ids);
+  for (const m of messages) {
+    if (m.mediaId && metas[m.mediaId]) m.media = metas[m.mediaId];
+  }
+  return messages;
+}
+
 async function handleAPI(req, res, url) {
   const route = url.pathname.replace(/\/+$/, '') || '/api';
   const method = req.method || 'GET';
@@ -710,11 +1731,10 @@ async function handleAPI(req, res, url) {
       storage: store.kind,
       durable: store.durable,
       startedAt: appState.startedAt,
-      users: undefined,
     });
   }
 
-  /* ---------- إعدادات عامة (بدون تسجيل دخول) ---------- */
+  /* ---------- إعدادات عامة ---------- */
   if (route === '/api/config') {
     return sendJSON(res, 200, { appName: APP_NAME, signupCodeRequired: !!SIGNUP_CODE });
   }
@@ -739,11 +1759,7 @@ async function handleAPI(req, res, url) {
       return sendJSON(res, 429, { error: 'rate_limited', message: 'محاولات كثيرة، جرّب بعد شوية' });
     }
 
-    const user = await store.createUser({
-      username,
-      displayName,
-      passHash: hashPassword(password),
-    });
+    const user = await store.createUser({ username, displayName, passHash: hashPassword(password) });
     if (!user) {
       return sendJSON(res, 409, { error: 'username_taken', message: 'اسم المستخدم ده محجوز، جرّب اسم تاني' });
     }
@@ -772,7 +1788,7 @@ async function handleAPI(req, res, url) {
     const token = crypto.randomBytes(32).toString('base64url');
     await store.createSession(hashToken(token), found.id);
     res.setHeader('Set-Cookie', sessionCookie(req, token, SESSION_DAYS * 86400));
-    const user = { id: found.id, username: found.username, displayName: found.displayName };
+    const user = { id: found.id, username: found.username, displayName: found.displayName, bio: found.bio || '', avatar: found.avatar || null };
     const chats = await store.listChats(user.id);
     const unread = await store.countUnread(user.id);
     return sendJSON(res, 200, { user, chats, unread, durable: store.durable, appName: APP_NAME });
@@ -792,19 +1808,14 @@ async function handleAPI(req, res, url) {
   if (route === '/api/me' && method === 'GET') {
     const chats = await store.listChats(me.id);
     const unread = await store.countUnread(me.id);
-    return sendJSON(res, 200, {
-      user: me,
-      chats,
-      unread,
-      durable: store.durable,
-      appName: APP_NAME,
-      storage: store.kind,
-    });
+    return sendJSON(res, 200, { user: me, chats, unread, durable: store.durable, appName: APP_NAME, storage: store.kind });
   }
 
   if (route === '/api/chats' && method === 'GET') {
     const chats = await store.listChats(me.id);
-    for (const chat of chats) chat.online = isOnline(chat.peer.id);
+    for (const chat of chats) {
+      if (chat.type === 'dm' && chat.peer) chat.online = isOnline(chat.peer.id);
+    }
     return sendJSON(res, 200, { chats, unread: await store.countUnread(me.id) });
   }
 
@@ -815,36 +1826,201 @@ async function handleAPI(req, res, url) {
     return sendJSON(res, 200, { users });
   }
 
+  /* ---------- البروفايل ---------- */
+
+  if (route === '/api/profile' && method === 'POST') {
+    const body = await readBody(req);
+    const user = await store.updateProfile(me.id, { bio: String(body.bio || '') });
+    return sendJSON(res, 200, { user });
+  }
+
+  if (route === '/api/profile/avatar' && method === 'POST') {
+    const mime = cleanMime(req.headers['content-type']);
+    if (!mime || !isImageMime(mime)) {
+      return sendJSON(res, 415, { error: 'bad_type', message: 'الصورة لازم تكون JPG أو PNG أو WebP' });
+    }
+    let buffer;
+    try {
+      buffer = await readRawBody(req, MAX_IMAGE_BYTES);
+    } catch {
+      return sendJSON(res, 413, { error: 'too_large', message: 'الصورة كبيرة أوي' });
+    }
+    if (!buffer.length) return sendJSON(res, 400, { error: 'empty', message: 'الملف فاضي' });
+    const saved = await store.saveMedia({
+      ownerId: me.id,
+      scopeKey: profileKey(me.id),
+      mime,
+      size: buffer.length,
+      buffer,
+    });
+    const user = await store.setAvatar(me.id, saved.id);
+    return sendJSON(res, 200, { user, mediaId: saved.id });
+  }
+
+  if (route.startsWith('/api/profile/') && method === 'GET') {
+    const targetId = route.slice('/api/profile/'.length);
+    const user = await store.findUserById(targetId);
+    if (!user) return sendJSON(res, 404, { error: 'no_such_user', message: 'المستخدم غير موجود' });
+    const relation = await relationBetween(me.id, user.id);
+    return sendJSON(res, 200, { user, isMe: user.id === me.id, online: isOnline(user.id), relation });
+  }
+
+  /* ---------- الجروبات ---------- */
+
+  if (route === '/api/groups' && method === 'POST') {
+    const body = await readBody(req);
+    const name = String(body.name || '').trim();
+    const memberIds = Array.isArray(body.memberIds) ? body.memberIds.filter((x) => typeof x === 'string').slice(0, 60) : [];
+    if (!name) return sendJSON(res, 400, { error: 'no_name', message: 'اكتب اسم للجروب' });
+    const group = await store.createGroup({ name, ownerId: me.id, memberIds });
+    for (const member of group.members) {
+      if (member.id !== me.id) pushTo(member.id, { type: 'chat-new', chatId: group.id, chatType: 'group' });
+    }
+    return sendJSON(res, 201, { group });
+  }
+
+  if (route.startsWith('/api/groups/') && method === 'POST') {
+    const parts = route.split('/').filter(Boolean); // api, groups, :id, action
+    const groupId = parts[2];
+    const action = parts[3];
+    const isMember = await store.isGroupMember(groupId, me.id);
+    if (!isMember) return sendJSON(res, 403, { error: 'not_member', message: 'إنت مش عضو في الجروب ده' });
+    const group = await store.getGroup(groupId);
+    if (!group) return sendJSON(res, 404, { error: 'no_group', message: 'الجروب مش موجود' });
+
+    if (action === 'members') {
+      const body = await readBody(req);
+      const userIds = Array.isArray(body.userIds) ? body.userIds.filter((x) => typeof x === 'string').slice(0, 60) : [];
+      const updated = await store.addGroupMembers(groupId, userIds);
+      for (const userId of userIds) pushTo(userId, { type: 'chat-new', chatId: groupId, chatType: 'group' });
+      return sendJSON(res, 200, { group: updated });
+    }
+
+    if (action === 'leave') {
+      if (group.ownerId === me.id) {
+        return sendJSON(res, 400, { error: 'owner_cannot_leave', message: 'إنت صاحب الجروب — مش ممكن تسيبه' });
+      }
+      await store.leaveGroup(groupId, me.id);
+      return sendJSON(res, 200, { ok: true });
+    }
+
+    return sendJSON(res, 404, { error: 'not_found', message: 'المسار غير موجود' });
+  }
+
+  if (route.startsWith('/api/groups/') && method === 'GET') {
+    const groupId = route.slice('/api/groups/'.length);
+    if (!(await store.isGroupMember(groupId, me.id))) {
+      return sendJSON(res, 403, { error: 'not_member', message: 'إنت مش عضو في الجروب ده' });
+    }
+    const group = await store.getGroup(groupId);
+    if (!group) return sendJSON(res, 404, { error: 'no_group', message: 'الجروب مش موجود' });
+    return sendJSON(res, 200, { group, isOwner: group.ownerId === me.id });
+  }
+
+  /* ---------- الرسايل ---------- */
+
   if (route === '/api/messages' && method === 'GET') {
     const peerId = url.searchParams.get('peer') || '';
+    const groupId = url.searchParams.get('group') || '';
     const before = Number(url.searchParams.get('before') || 0) || null;
+
+    if (groupId) {
+      if (!(await store.isGroupMember(groupId, me.id))) {
+        return sendJSON(res, 403, { error: 'not_member', message: 'إنت مش عضو في الجروب ده' });
+      }
+      const group = await store.getGroup(groupId);
+      const messages = await store.listGroupMessages(groupId, before, 50);
+      await attachMediaMeta(messages);
+      return sendJSON(res, 200, { group, messages });
+    }
+
     const peer = await store.findUserById(peerId);
     if (!peer) return sendJSON(res, 404, { error: 'no_such_user', message: 'المستخدم غير موجود' });
-    const messages = await store.listMessages(me.id, peerId, before, 50);
+    const messages = await store.listDirectMessages(me.id, peerId, before, 50);
+    await attachMediaMeta(messages);
     return sendJSON(res, 200, { peer, messages, online: isOnline(peerId) });
   }
 
   if (route === '/api/messages' && method === 'POST') {
     const body = await readBody(req);
+    const kind = MEDIA_KINDS.has(body.kind) ? body.kind : 'text';
     const text = String(body.body || '').trim();
     const to = String(body.to || '');
-    if (!text) return sendJSON(res, 400, { error: 'empty', message: 'الرسالة فاضية' });
+    const groupId = String(body.group || '');
+    const mediaId = body.mediaId ? String(body.mediaId) : null;
+
+    if (kind === 'text' && !text) return sendJSON(res, 400, { error: 'empty', message: 'الرسالة فاضية' });
     if (text.length > MAX_BODY) return sendJSON(res, 400, { error: 'too_long', message: 'الرسالة طويلة أوي' });
-    if (to === me.id) return sendJSON(res, 400, { error: 'self', message: 'مش ممكن تبعت لنفسك' });
-    const peer = await store.findUserById(to);
-    if (!peer) return sendJSON(res, 404, { error: 'no_such_user', message: 'المستخدم غير موجود' });
+    if (kind !== 'text' && !mediaId) return sendJSON(res, 400, { error: 'no_media', message: 'مفيش ملف مرفق' });
+    if (!groupId && to === me.id) return sendJSON(res, 400, { error: 'self', message: 'مش ممكن تبعت لنفسك' });
     if (tooManyAttempts('msg:' + me.id, 60, 60 * 1000)) {
       return sendJSON(res, 429, { error: 'rate_limited', message: 'بتبعت بسرعة أوي، استنى شوية' });
     }
-    const message = await store.createMessage({ senderId: me.id, recipientId: to, body: text });
-    pushTo(to, { type: 'message', message });
-    pushTo(me.id, { type: 'message', message });
+
+    let peer = null;
+    let group = null;
+
+    if (groupId) {
+      if (!(await store.isGroupMember(groupId, me.id))) {
+        return sendJSON(res, 403, { error: 'not_member', message: 'إنت مش عضو في الجروب ده' });
+      }
+      group = await store.getGroup(groupId);
+    } else {
+      peer = await store.findUserById(to);
+      if (!peer) return sendJSON(res, 404, { error: 'no_such_user', message: 'المستخدم غير موجود' });
+      const blocked = await store.blockState(me.id, to);
+      if (blocked.iBlocked || blocked.blockedMe) {
+        return sendJSON(res, 403, { error: 'blocked', message: 'مش ممكن تبعت للشخص ده' });
+      }
+      if (!(await store.canMessage(me.id, to))) {
+        return sendJSON(res, 403, { error: 'request_required', message: 'ابعت طلب مراسلة الأول' });
+      }
+    }
+
+    if (mediaId) {
+      const found = await store.getMedia(mediaId);
+      if (!found) return sendJSON(res, 404, { error: 'no_media', message: 'الملف مش موجود' });
+      const expectedScope = groupId ? groupKey(groupId) : dmKey(me.id, to);
+      if (found.meta.ownerId !== me.id || found.meta.scopeKey !== expectedScope) {
+        return sendJSON(res, 403, { error: 'bad_media', message: 'الملف ده مش بتاع المحادثة دي' });
+      }
+    }
+
+    const message = await store.createMessage({
+      senderId: me.id,
+      recipientId: groupId ? null : to,
+      groupId: groupId || null,
+      kind,
+      body: text,
+      mediaId,
+    });
+
+    const payload = { type: 'message', message };
+    await attachMediaMeta([message]);
+    if (groupId) {
+      await pushToGroupMembers(groupId, payload, null);
+    } else {
+      pushTo(to, payload);
+      pushTo(me.id, payload);
+    }
     return sendJSON(res, 201, { message });
   }
+
+  /* ---------- القراءة والكتابة ---------- */
 
   if (route === '/api/read' && method === 'POST') {
     const body = await readBody(req);
     const peerId = String(body.peer || '');
+    const groupId = String(body.group || '');
+
+    if (groupId) {
+      if (!(await store.isGroupMember(groupId, me.id))) {
+        return sendJSON(res, 403, { error: 'not_member', message: 'إنت مش عضو في الجروب ده' });
+      }
+      await store.markGroupRead(groupId, me.id);
+      return sendJSON(res, 200, { ok: true, unread: await store.countUnread(me.id) });
+    }
+
     if (!peerId) return sendJSON(res, 400, { error: 'no_peer', message: 'مفيش محادثة' });
     const result = await store.markRead(me.id, peerId);
     if (result.upTo) pushTo(peerId, { type: 'read', peerId: me.id, upTo: result.upTo });
@@ -854,12 +2030,174 @@ async function handleAPI(req, res, url) {
   if (route === '/api/typing' && method === 'POST') {
     const body = await readBody(req);
     const to = String(body.to || '');
-    if (to) pushTo(to, { type: 'typing', from: me.id });
+    const groupId = String(body.group || '');
+    if (groupId) {
+      if (await store.isGroupMember(groupId, me.id)) {
+        await pushToGroupMembers(groupId, { type: 'typing', from: me.id, groupId }, me.id);
+      }
+    } else if (to) {
+      pushTo(to, { type: 'typing', from: me.id });
+    }
     return sendJSON(res, 200, { ok: true });
   }
 
   if (route === '/api/ping' && method === 'POST') {
     return sendJSON(res, 200, { ok: true, at: nowISO() });
+  }
+
+  /* ---------- رفع الميديا ---------- */
+
+  if (route === '/api/upload' && method === 'POST') {
+    const kind = url.searchParams.get('kind') || '';
+    const peerId = url.searchParams.get('peer') || '';
+    const groupId = url.searchParams.get('group') || '';
+    const mime = cleanMime(req.headers['content-type']);
+    const limit = kind === 'voice' ? MAX_VOICE_BYTES : MAX_IMAGE_BYTES;
+
+    if (!MEDIA_KINDS.has(kind)) return sendJSON(res, 400, { error: 'bad_kind', message: 'نوع الملف مش مدعوم' });
+    if (!mime) return sendJSON(res, 415, { error: 'bad_type', message: 'صيغة الملف مش مدعومة' });
+    if (kind === 'image' && !isImageMime(mime)) return sendJSON(res, 415, { error: 'bad_type', message: 'ده مش ملف صورة' });
+    if (kind === 'voice' && isImageMime(mime)) return sendJSON(res, 415, { error: 'bad_type', message: 'ده مش ملف صوت' });
+
+    let scopeKey = '';
+    if (groupId) {
+      if (!(await store.isGroupMember(groupId, me.id))) {
+        return sendJSON(res, 403, { error: 'not_member', message: 'إنت مش عضو في الجروب ده' });
+      }
+      scopeKey = groupKey(groupId);
+    } else {
+      const peer = await store.findUserById(peerId);
+      if (!peer) return sendJSON(res, 404, { error: 'no_such_user', message: 'المستخدم غير موجود' });
+      scopeKey = dmKey(me.id, peerId);
+    }
+
+    let buffer;
+    try {
+      buffer = await readRawBody(req, limit);
+    } catch {
+      return sendJSON(res, 413, { error: 'too_large', message: 'الملف كبير أوي' });
+    }
+    if (!buffer.length) return sendJSON(res, 400, { error: 'empty', message: 'الملف فاضي' });
+
+    const width = Number(url.searchParams.get('w') || 0) || null;
+    const height = Number(url.searchParams.get('h') || 0) || null;
+    const duration = Math.round(Number(url.searchParams.get('d') || 0)) || null;
+
+    const media = await store.saveMedia({ ownerId: me.id, scopeKey, mime, width, height, duration, buffer });
+    return sendJSON(res, 201, { media });
+  }
+
+  if (route.startsWith('/api/media/') && method === 'GET') {
+    const mediaId = route.slice('/api/media/'.length);
+    const found = await store.getMedia(mediaId);
+    if (!found) return sendJSON(res, 404, { error: 'no_media', message: 'الملف مش موجود' });
+
+    const { meta, buffer } = found;
+    let ok = false;
+    if (meta.scopeKey.startsWith('profile:')) ok = true;
+    else if (meta.scopeKey.startsWith('dm:')) ok = meta.scopeKey.slice(3).split('|').includes(me.id);
+    else if (meta.scopeKey.startsWith('g:')) ok = await store.isGroupMember(meta.scopeKey.slice(2), me.id);
+    if (!ok) return sendJSON(res, 403, { error: 'forbidden', message: 'مش مسموح' });
+
+    return sendBuffer(res, 200, buffer, meta.mime, 'private, max-age=604800');
+  }
+
+  /* ---------- طلبات المراسلة ---------- */
+
+  if (route === '/api/requests' && method === 'GET') {
+    const requests = await store.listRequests(me.id);
+    const blocked = await store.listBlocks(me.id);
+    return sendJSON(res, 200, { ...requests, blocked });
+  }
+
+  if (route === '/api/requests' && method === 'POST') {
+    const body = await readBody(req);
+    const to = String(body.to || '');
+    if (!to || to === me.id) return sendJSON(res, 400, { error: 'bad_target', message: 'مش ممكن تبعت طلب لنفسك' });
+    const target = await store.findUserById(to);
+    if (!target) return sendJSON(res, 404, { error: 'no_such_user', message: 'المستخدم غير موجود' });
+    if (tooManyAttempts('req:' + me.id, 20, 60 * 60 * 1000)) {
+      return sendJSON(res, 429, { error: 'rate_limited', message: 'طلبات كثيرة، جرّب بعد شوية' });
+    }
+    const blocked = await store.blockState(me.id, to);
+    if (blocked.iBlocked || blocked.blockedMe) {
+      return sendJSON(res, 403, { error: 'blocked', message: 'مش ممكن تبعت طلب للشخص ده' });
+    }
+    if (await store.canMessage(me.id, to)) {
+      return sendJSON(res, 409, { error: 'already_connected', message: 'إنتوا أصلاً بتتكلموا — افتح المحادثة على طول' });
+    }
+    const request = await store.createRequest({ fromId: me.id, toId: to, message: body.message });
+    pushTo(to, { type: 'request', request: { id: request.id, user: me, message: request.message, at: request.createdAt } });
+    return sendJSON(res, 201, { request });
+  }
+
+  if (route.startsWith('/api/requests/') && method === 'POST') {
+    const parts = route.split('/').filter(Boolean); // api, requests, :id, respond
+    const requestId = parts[2];
+    if (parts[3] !== 'respond') return sendJSON(res, 404, { error: 'not_found', message: 'المسار غير موجود' });
+    const body = await readBody(req);
+    const accept = !!body.accept;
+    const updated = await store.respondRequest(requestId, me.id, accept);
+    if (!updated) return sendJSON(res, 404, { error: 'no_request', message: 'الطلب مش موجود أو اترد عليه خلاص' });
+    if (accept) {
+      pushTo(updated.fromId, { type: 'request-accepted', userId: me.id, requestId: updated.id });
+      pushTo(updated.fromId, { type: 'chat-new', chatId: me.id, chatType: 'dm' });
+    }
+    return sendJSON(res, 200, { request: updated });
+  }
+
+  /* ---------- الحظر ---------- */
+
+  if (route === '/api/block' && method === 'POST') {
+    const body = await readBody(req);
+    const peerId = String(body.peer || '');
+    if (!peerId || peerId === me.id) return sendJSON(res, 400, { error: 'bad_target', message: 'مش ممكن تحظر نفسك' });
+    const peer = await store.findUserById(peerId);
+    if (!peer) return sendJSON(res, 404, { error: 'no_such_user', message: 'المستخدم غير موجود' });
+    await store.blockUser(me.id, peerId);
+    const chats = await store.listChats(me.id);
+    const mine = chats.find((c) => c.type === 'dm' && c.peer && c.peer.id === peerId);
+    if (mine && mine.last) await store.hideChat(me.id, peerId, mine.last.id);
+    return sendJSON(res, 200, { ok: true });
+  }
+
+  if (route.startsWith('/api/block/') && method === 'DELETE') {
+    const peerId = route.slice('/api/block/'.length);
+    await store.unblockUser(me.id, peerId);
+    return sendJSON(res, 200, { ok: true });
+  }
+
+  /* ---------- حذف المحادثة من القائمة ---------- */
+
+  if (route.startsWith('/api/chats/') && method === 'DELETE') {
+    const peerId = route.slice('/api/chats/'.length);
+    const chats = await store.listChats(me.id);
+    const chat = chats.find((c) => c.type === 'dm' && c.peer && c.peer.id === peerId);
+    if (chat && chat.last) await store.hideChat(me.id, peerId, chat.last.id);
+    return sendJSON(res, 200, { ok: true });
+  }
+
+  /* ---------- حذف رسالة للجميع ---------- */
+
+  if (route.startsWith('/api/messages/') && method === 'DELETE') {
+    const messageId = Number(route.slice('/api/messages/'.length));
+    if (!messageId) return sendJSON(res, 400, { error: 'bad_id', message: 'رسالة غير معروفة' });
+    const existing = await store.getMessage(messageId);
+    if (!existing) return sendJSON(res, 404, { error: 'no_message', message: 'الرسالة مش موجودة' });
+    if (existing.from !== me.id) {
+      return sendJSON(res, 403, { error: 'not_owner', message: 'مش ممكن تحذف رسالة حد تاني' });
+    }
+    const updated = await store.deleteMessage(messageId, me.id);
+    if (!updated || updated.error) {
+      return sendJSON(res, 400, { error: 'delete_failed', message: 'مش قادر يحذف الرسالة' });
+    }
+    const payload = { type: 'message-deleted', id: messageId, from: updated.from, to: updated.to, groupId: updated.groupId };
+    if (updated.groupId) await pushToGroupMembers(updated.groupId, payload, null);
+    else {
+      pushTo(updated.to, payload);
+      pushTo(updated.from, payload);
+    }
+    return sendJSON(res, 200, { message: updated });
   }
 
   if (route === '/api/stream' && method === 'GET') {
@@ -930,7 +2268,7 @@ function manifest() {
 
 function serviceWorker() {
   return `/* شاتك — service worker */
-const CACHE = 'chatak-v1';
+const CACHE = 'chatk-v2';
 const SHELL = ['/', '/index.html', '/app.js', '/styles.css', '/manifest.webmanifest', '/icon-192.png', '/icon-512.png'];
 
 self.addEventListener('install', (event) => {
