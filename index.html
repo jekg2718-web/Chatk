@@ -13,7 +13,7 @@
 <link rel="manifest" href="/manifest.webmanifest">
 <link rel="icon" href="/favicon.ico">
 <link rel="apple-touch-icon" href="/apple-touch-icon.png">
-<link rel="stylesheet" href="/styles.css">
+<link rel="stylesheet" href="/styles.css?v=2.1">
 </head>
 <body>
 
@@ -28,6 +28,7 @@
     <img class="auth-logo" src="/icon-192.png" alt="" width="76" height="76">
     <h1 class="auth-title">شاتك</h1>
     <p class="auth-sub">رسايل بينك وبين أصحابك — باسم مستخدم وكلمة مرور بس</p>
+    <p id="auth-db-warn" class="warn warn-strong" hidden></p>
 
     <div class="tabs" role="tablist">
       <button class="tab is-active" data-tab="login" role="tab" aria-selected="true">دخول</button>
@@ -62,6 +63,7 @@
     </form>
 
     <p class="fineprint">مفيش إيميل ولا رقم موبايل ولا كود تحقق. اسم وكلمة مرور وخلاص — بس احفظهم كويس، لأن مفيش استرجاع بكلمة المرور.</p>
+    <p class="version" id="auth-version">v2.1</p>
   </div>
 </section>
 
@@ -71,6 +73,7 @@
     <div class="topbar-title">
       <img src="/icon-192.png" alt="" width="28" height="28" class="brand-icon">
       <h1>شاتك</h1>
+      <span class="version" id="app-version">v2.1</span>
     </div>
     <div class="topbar-actions">
       <button class="icon-btn" id="btn-install" title="ثبّت التطبيق على الشاشة" aria-label="ثبّت التطبيق" hidden>
@@ -121,6 +124,11 @@
       </div>
     </button>
   </header>
+
+  <div id="chat-error" class="chat-error" hidden>
+    <p id="chat-error-text">مش قادر يحمّل المحادثة</p>
+    <button type="button" class="btn btn-primary btn-small" id="chat-retry">جرّب تاني</button>
+  </div>
 
   <div id="messages" class="messages" aria-live="polite"></div>
   <div id="typing" class="typing" hidden>بيكتب…</div>
@@ -300,6 +308,14 @@
 
 <input type="file" id="avatar-input" accept="image/*" hidden>
 
-<script src="/app.js" defer></script>
+<!-- شاشة التحميل -->
+<div id="splash" class="splash" hidden>
+  <img src="/icon-192.png" alt="" width="72" height="72" class="auth-logo">
+  <p id="splash-text" class="splash-text">بنجهّز التطبيق…</p>
+  <button type="button" class="btn btn-primary btn-small" id="splash-retry" hidden>جرّب تاني</button>
+  <p class="version" id="splash-version">v2.1</p>
+</div>
+
+<script src="/app.js?v=2.1" defer></script>
 </body>
 </html>

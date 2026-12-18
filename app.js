@@ -28,8 +28,38 @@ const state = {
 
 /* ------------------------------- أدوات ------------------------------- */
 
+const TOKEN_KEY = 'chatk-token';
+
+function getToken() {
+  try {
+    return localStorage.getItem(TOKEN_KEY) || '';
+  } catch {
+    return '';
+  }
+}
+
+function setToken(token) {
+  try {
+    if (token) localStorage.setItem(TOKEN_KEY, token);
+    else localStorage.removeItem(TOKEN_KEY);
+  } catch {
+    /* التخزين المحلي مقفول */
+  }
+}
+
+function mediaUrl(id) {
+  const token = getToken();
+  return '/api/media/' + id + (token ? '?t=' + encodeURIComponent(token) : '');
+}
+
+function sleep(ms) {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
 async function api(path, options = {}) {
   const opts = { credentials: 'same-origin', ...options };
+  const token = getToken();
+  if (token) opts.headers = { 'X-Session': token, ...(opts.headers || {}) };
   if (opts.body && typeof opts.body !== 'string') {
     opts.headers = { 'Content-Type': 'application/json', ...(opts.headers || {}) };
     opts.body = JSON.stringify(opts.body);
@@ -42,6 +72,7 @@ async function api(path, options = {}) {
     /* ردود فاضية */
   }
   if (!res.ok) {
+    if (res.status === 401 && !path.startsWith('/api/login') && !path.startsWith('/api/register')) setToken('');
     const err = new Error(data.message || 'حصل خطأ، جرّب تاني');
     err.status = res.status;
     throw err;
@@ -126,7 +157,7 @@ function avatarEl(user, extra = '') {
   const name = (user && (user.displayName || user.username)) || '?';
   if (user && user.avatar) {
     const img = document.createElement('img');
-    img.src = '/api/media/' + user.avatar;
+    img.src = mediaUrl(user.avatar);
     img.alt = '';
     img.loading = 'lazy';
     el.append(img);
@@ -189,6 +220,32 @@ function initTheme() {
     });
   });
 }
+
+/* ------------------------------- نسخة التطبيق ------------------------------- */
+
+function setVersions(version) {
+  for (const id of ['auth-version', 'app-version', 'splash-version']) {
+    const el = document.getElementById(id);
+    if (el) el.textContent = 'v' + version;
+  }
+}
+
+/* ------------------------------- شاشة التحميل ------------------------------- */
+
+function showSplash(text, canRetry) {
+  const box = $('#splash');
+  if (!box) return;
+  box.hidden = false;
+  $('#splash-text').textContent = text;
+  $('#splash-retry').hidden = !canRetry;
+}
+
+function hideSplash() {
+  const box = $('#splash');
+  if (box) box.hidden = true;
+}
+
+$('#splash-retry').addEventListener('click', () => location.reload());
 
 /* ------------------------------- الشاشات ------------------------------- */
 
@@ -274,6 +331,8 @@ $('#auth-form').addEventListener('submit', async (event) => {
 /* ------------------------------ التطبيق ------------------------------ */
 
 function enterApp(data) {
+  if (data.token) setToken(data.token);
+  if (data.version) setVersions(data.version);
   state.me = data.user;
   state.chats = data.chats || [];
   state.durable = data.durable !== false;
@@ -301,6 +360,7 @@ async function doLogout() {
   } catch {
     /* نخرج محليًا على أي حال */
   }
+  setToken('');
   if (state.stream) state.stream.close();
   state.stream = null;
   state.me = null;
@@ -557,6 +617,7 @@ async function openChat(target) {
 
   $('#messages').innerHTML = '';
   $('#typing').hidden = true;
+  hideChatError();
   showScreen('chat');
 
   try {
@@ -575,9 +636,33 @@ async function openChat(target) {
     renderMessages();
     await markRead();
   } catch (err) {
-    toast(err.message);
+    if (err.status === 401) {
+      handleSignedOut();
+      return;
+    }
+    showChatError(
+      err.status ? err.message : 'مش قادر يوصل للسيرفر — اتأكد من النت وجرّب تاني',
+      () => openChat(target)
+    );
   }
 }
+
+function showChatError(message, retry) {
+  state.chatRetry = retry;
+  const box = $('#chat-error');
+  box.hidden = false;
+  $('#chat-error-text').textContent = message || 'مش قادر يحمّل المحادثة';
+}
+
+function hideChatError() {
+  const box = $('#chat-error');
+  if (box) box.hidden = true;
+}
+
+$('#chat-retry').addEventListener('click', () => {
+  hideChatError();
+  if (state.chatRetry) state.chatRetry();
+});
 
 function memberLabel(count) {
   if (count === 1) return 'عضو واحد';
@@ -645,7 +730,7 @@ function bubble(message) {
   } else if (message.kind === 'image' && message.mediaId) {
     const img = document.createElement('img');
     img.className = 'msg-img';
-    img.src = '/api/media/' + message.mediaId;
+    img.src = mediaUrl(message.mediaId);
     img.alt = 'صورة';
     img.loading = 'lazy';
     img.addEventListener('load', () => scrollToBottom(false));
@@ -714,7 +799,7 @@ function voiceBubble(message) {
 
   const ensure = () => {
     if (audio) return audio;
-    audio = new Audio('/api/media/' + message.mediaId);
+    audio = new Audio(mediaUrl(message.mediaId));
     audio.preload = 'auto';
     audio.addEventListener('timeupdate', sync);
     audio.addEventListener('ended', () => {
@@ -1651,7 +1736,8 @@ $('#gi-leave').addEventListener('click', async () => {
 
 function connectStream() {
   if (state.stream) state.stream.close();
-  const es = new EventSource('/api/stream');
+  const token = getToken();
+  const es = new EventSource('/api/stream' + (token ? '?t=' + encodeURIComponent(token) : ''));
   state.stream = es;
   state.streamErrors = 0;
 
@@ -1749,6 +1835,7 @@ function handleEvent(payload) {
 }
 
 function handleSignedOut() {
+  setToken('');
   if (state.stream) state.stream.close();
   state.stream = null;
   state.me = null;
@@ -1809,19 +1896,52 @@ window.addEventListener('appinstalled', () => {
   initTheme();
   setAuthMode('login');
   registerServiceWorker();
+  showSplash('بنجهّز التطبيق…', false);
 
-  try {
-    const cfg = await api('/api/config');
-    state.signupCodeRequired = !!cfg.signupCodeRequired;
-    $('#code-wrap').hidden = !state.signupCodeRequired;
-  } catch {
-    /* السيرفر لسه بيصحى */
+  // إعدادات السيرفر (نسخة + حالة قاعدة البيانات) — بنحاول كذا مرة
+  for (let attempt = 0; attempt < 4; attempt++) {
+    try {
+      const cfg = await api('/api/config');
+      state.signupCodeRequired = !!cfg.signupCodeRequired;
+      $('#code-wrap').hidden = !state.signupCodeRequired;
+      if (cfg.version) setVersions(cfg.version);
+      if (cfg.durable === false || cfg.problem) {
+        const warn = $('#auth-db-warn');
+        warn.hidden = false;
+        warn.textContent = cfg.problem || 'قاعدة البيانات مش متوصلة — الرسايل مش هتتحفظ.';
+      }
+      break;
+    } catch {
+      if (attempt === 3) break;
+      await sleep(1500);
+    }
   }
 
-  try {
-    const data = await api('/api/me');
-    enterApp(data);
-  } catch (err) {
-    showScreen('auth');
+  // الجلسة: 401 = سجّل دخول، أي مشكلة تانية = نستنى السيرفر
+  for (let attempt = 0; attempt < 8; attempt++) {
+    try {
+      const data = await api('/api/me');
+      hideSplash();
+      enterApp(data);
+      return;
+    } catch (err) {
+      if (err.status === 401) {
+        hideSplash();
+        showScreen('auth');
+        return;
+      }
+      if (err.status === 503) {
+        hideSplash();
+        showScreen('auth');
+        const warn = $('#auth-db-warn');
+        warn.hidden = false;
+        warn.textContent = err.message;
+        return;
+      }
+      showSplash(attempt < 3 ? 'السيرفر بيصحى… استنى ثانية' : 'لسه بنستنى السيرفر…', attempt >= 3);
+      await sleep(2500);
+    }
   }
+
+  showSplash('السيرفر مش راضي يرد دلوقتي. اضغط "جرّب تاني".', true);
 })();

@@ -887,3 +887,74 @@ html[data-theme="dark"] .icon-moon { display: none; }
   opacity: .75;
   font-size: 14px;
 }
+
+/* ===================== إضافات v2.1: نسخة، تحميل، أخطاء ===================== */
+
+.version {
+  font-size: 11px;
+  color: var(--muted);
+  opacity: .8;
+  direction: ltr;
+  letter-spacing: .3px;
+  margin: 8px 0 0;
+  text-align: center;
+}
+
+.topbar-title .version { margin: 0 2px 0 0; align-self: flex-start; padding-top: 2px; }
+
+.splash {
+  position: fixed;
+  inset: 0;
+  z-index: 50;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 14px;
+  padding: 24px;
+  text-align: center;
+  background:
+    radial-gradient(120% 55% at 50% 0%, var(--brand-soft), transparent 70%),
+    var(--bg);
+}
+
+.splash-text { margin: 0; color: var(--muted); font-size: 14px; max-width: 280px; line-height: 1.6; }
+.splash .btn { width: auto; padding: 10px 22px; }
+
+.warn-strong {
+  background: #fdecea;
+  color: #9b1c12;
+  border: 1px solid #f5c6c0;
+  text-align: start;
+  margin: 0 0 12px;
+}
+
+html[data-theme="dark"] .warn-strong {
+  background: #3d1a16;
+  color: #ffb4a8;
+  border-color: #5a2620;
+}
+
+@media (prefers-color-scheme: dark) {
+  html:not([data-theme="light"]) .warn-strong {
+    background: #3d1a16;
+    color: #ffb4a8;
+    border-color: #5a2620;
+  }
+}
+
+.chat-error {
+  margin: 14px 14px 0;
+  padding: 14px;
+  border-radius: 14px;
+  background: var(--surface);
+  border: 1px solid var(--line);
+  text-align: center;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 10px;
+}
+
+.chat-error p { margin: 0; color: var(--danger); font-size: 14px; }
+.chat-error .btn { width: auto; padding: 9px 20px; }

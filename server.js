@@ -15,6 +15,7 @@ const DATA_DIR = process.env.DATA_DIR || path.join(__dirname, 'data');
 const DATABASE_URL = process.env.DATABASE_URL || '';
 const APP_NAME = process.env.APP_NAME || 'شاتك';   // الاسم اللي يظهر في الواجهة
 const APP_SLUG = 'Chatk';                         // الاسم الإنجليزي (الريبو والمانيفست)
+const APP_VERSION = '2.1';                        // يظهر في الشاشة عشان نتأكد إن آخر نسخة هي اللي شغالة
 const SIGNUP_CODE = process.env.SIGNUP_CODE || ''; // اختياري: لو حطيته، التسجيل يحتاج كود دعوة
 
 const MAX_BODY = 4000;             // أقصى طول للرسالة النصية
@@ -1160,7 +1161,13 @@ function createPostgresStore(connectionString) {
           makeChatEntry({
             type: 'dm',
             id: row.peer_id,
-            peer: pubUserRow(row),
+            peer: {
+              id: row.peer_id,
+              username: row.username,
+              displayName: row.display_name || row.username,
+              bio: row.bio || '',
+              avatar: row.avatar_id || null,
+            },
             last: {
               id: Number(row.id),
               from: row.sender_id,
@@ -1285,18 +1292,25 @@ function createPostgresStore(connectionString) {
          ORDER BY r.created_at DESC LIMIT 50`,
         [userId]
       );
+      const reqUser = (row, idKey) => ({
+        id: row[idKey],
+        username: row.username,
+        displayName: row.display_name || row.username,
+        bio: row.bio || '',
+        avatar: row.avatar_id || null,
+      });
       return {
         incoming: incoming.rows.map((row) => ({
           id: row.id,
           message: row.message || '',
           at: iso(row.created_at),
-          user: pubUserRow(row),
+          user: reqUser(row, 'from_id'),
         })),
         outgoing: outgoing.rows.map((row) => ({
           id: row.id,
           status: row.status,
           at: iso(row.created_at),
-          user: pubUserRow(row),
+          user: reqUser(row, 'to_id'),
         })),
       };
     },
@@ -1665,20 +1679,43 @@ function openStream(req, res, userId) {
 /* الجلسة                                                              */
 /* ------------------------------------------------------------------ */
 
-async function currentUser(req) {
+function requestToken(req, url) {
+  const header = req.headers['x-session'];
+  if (header && typeof header === 'string') return header.trim();
   const cookies = parseCookies(req);
-  const token = cookies.sid;
+  if (cookies.sid) return cookies.sid;
+  if (url && url.searchParams.get('t')) return url.searchParams.get('t');
+  return '';
+}
+
+async function currentUser(req, url) {
+  const token = requestToken(req, url);
   if (!token) return null;
-  const session = await store.getSession(hashToken(token));
-  if (!session) return null;
-  return store.findUserById(session.userId);
+  try {
+    const session = await store.getSession(hashToken(token));
+    if (!session) return null;
+    return store.findUserById(session.userId);
+  } catch (err) {
+    console.error('[session]', err.message);
+    return null;
+  }
 }
 
 /* ------------------------------------------------------------------ */
 /* المسارات                                                            */
 /* ------------------------------------------------------------------ */
 
-const appState = { startedAt: nowISO() };
+const appState = { startedAt: nowISO(), dbError: null };
+
+function dbProblem() {
+  if (!DATABASE_URL) {
+    return 'مفيش قاعدة بيانات متوصلة (DATABASE_URL مش موجود). أي رسايل جديدة هتضيع مع أول إعادة تشغيل.';
+  }
+  if (appState.dbError) {
+    return 'قاعدة البيانات مش راضية تتوصل: ' + appState.dbError;
+  }
+  return null;
+}
 
 function isImageMime(mime) {
   return mime.startsWith('image/');
@@ -1725,18 +1762,29 @@ async function handleAPI(req, res, url) {
 
   /* ---------- حالة الخدمة ---------- */
   if (route === '/api/health') {
+    const problem = dbProblem();
     return sendJSON(res, 200, {
       ok: true,
+      degraded: !!problem,
       app: APP_NAME,
+      version: APP_VERSION,
       storage: store.kind,
       durable: store.durable,
       startedAt: appState.startedAt,
+      problem,
     });
   }
 
   /* ---------- إعدادات عامة ---------- */
   if (route === '/api/config') {
-    return sendJSON(res, 200, { appName: APP_NAME, signupCodeRequired: !!SIGNUP_CODE });
+    return sendJSON(res, 200, {
+      appName: APP_NAME,
+      version: APP_VERSION,
+      signupCodeRequired: !!SIGNUP_CODE,
+      storage: store.kind,
+      durable: store.durable && !appState.dbError,
+      problem: dbProblem(),
+    });
   }
 
   /* ---------- تسجيل حساب جديد ---------- */
@@ -1766,7 +1814,15 @@ async function handleAPI(req, res, url) {
     const token = crypto.randomBytes(32).toString('base64url');
     await store.createSession(hashToken(token), user.id);
     res.setHeader('Set-Cookie', sessionCookie(req, token, SESSION_DAYS * 86400));
-    return sendJSON(res, 201, { user, chats: [], unread: 0, durable: store.durable, appName: APP_NAME });
+    return sendJSON(res, 201, {
+      user,
+      token,
+      chats: [],
+      unread: 0,
+      durable: store.durable,
+      appName: APP_NAME,
+      version: APP_VERSION,
+    });
   }
 
   /* ---------- تسجيل الدخول ---------- */
@@ -1791,11 +1847,19 @@ async function handleAPI(req, res, url) {
     const user = { id: found.id, username: found.username, displayName: found.displayName, bio: found.bio || '', avatar: found.avatar || null };
     const chats = await store.listChats(user.id);
     const unread = await store.countUnread(user.id);
-    return sendJSON(res, 200, { user, chats, unread, durable: store.durable, appName: APP_NAME });
+    return sendJSON(res, 200, {
+      user,
+      token,
+      chats,
+      unread,
+      durable: store.durable,
+      appName: APP_NAME,
+      version: APP_VERSION,
+    });
   }
 
   /* ---------- من هنا: كل شيء يحتاج تسجيل دخول ---------- */
-  const me = await currentUser(req);
+  const me = await currentUser(req, url);
   if (!me) return sendJSON(res, 401, { error: 'unauthorized', message: 'لازم تسجّل دخول' });
 
   if (route === '/api/logout' && method === 'POST') {
@@ -1808,7 +1872,15 @@ async function handleAPI(req, res, url) {
   if (route === '/api/me' && method === 'GET') {
     const chats = await store.listChats(me.id);
     const unread = await store.countUnread(me.id);
-    return sendJSON(res, 200, { user: me, chats, unread, durable: store.durable, appName: APP_NAME, storage: store.kind });
+    return sendJSON(res, 200, {
+      user: me,
+      chats,
+      unread,
+      durable: store.durable,
+      appName: APP_NAME,
+      version: APP_VERSION,
+      storage: store.kind,
+    });
   }
 
   if (route === '/api/chats' && method === 'GET') {
@@ -2267,9 +2339,9 @@ function manifest() {
 }
 
 function serviceWorker() {
-  return `/* شاتك — service worker */
-const CACHE = 'chatk-v2';
-const SHELL = ['/', '/index.html', '/app.js', '/styles.css', '/manifest.webmanifest', '/icon-192.png', '/icon-512.png'];
+  return `/* شاتك — service worker (${APP_VERSION}) */
+const CACHE = 'chatk-v3';
+const SHELL = ['/manifest.webmanifest', '/icon-192.png', '/icon-512.png'];
 
 self.addEventListener('install', (event) => {
   event.waitUntil(
@@ -2289,14 +2361,25 @@ self.addEventListener('fetch', (event) => {
   const url = new URL(req.url);
   if (req.method !== 'GET' || url.origin !== self.location.origin) return;
   if (url.pathname.startsWith('/api/')) return; // الشبكة فقط لطلبات الـ API
+
+  // صفحات وكود التطبيق: من الشبكة دايمًا عشان أي تحديث يبان فورًا
+  if (url.pathname === '/' || url.pathname === '/index.html' || url.pathname === '/app.js' || url.pathname === '/styles.css') {
+    event.respondWith(fetch(req, { cache: 'no-store' }).catch(() => caches.match(req).then((hit) => hit || Response.error())));
+    return;
+  }
+
+  // الأيقونات والمانيفست: كاش مع تحديث في الخلفية
   event.respondWith(
-    fetch(req)
-      .then((res) => {
-        const copy = res.clone();
-        caches.open(CACHE).then((cache) => cache.put(req, copy)).catch(() => {});
-        return res;
-      })
-      .catch(() => caches.match(req).then((hit) => hit || caches.match('/index.html')))
+    caches.match(req).then((hit) => {
+      const network = fetch(req)
+        .then((res) => {
+          const copy = res.clone();
+          caches.open(CACHE).then((cache) => cache.put(req, copy)).catch(() => {});
+          return res;
+        })
+        .catch(() => hit || Response.error());
+      return hit || network;
+    })
   );
 });
 `;
@@ -2320,16 +2403,23 @@ const server = http.createServer(async (req, res) => {
   }
 
   try {
+    if (appState.dbError && url.pathname !== '/api/health' && url.pathname !== '/api/config') {
+      if (url.pathname.startsWith('/api/')) {
+        return sendJSON(res, 503, { error: 'db_down', message: 'قاعدة البيانات مش متوصلة — جرّب تاني بعد شوية' });
+      }
+      return sendText(res, 503, dbErrorPage(), 'text/html; charset=utf-8');
+    }
+
     if (url.pathname.startsWith('/api/')) {
       await handleAPI(req, res, url);
       return;
     }
 
     if (url.pathname === '/' || url.pathname === '/index.html') {
-      return serveStatic(req, res, 'index.html');
+      return serveStatic(req, res, 'index.html', 'no-store');
     }
     if (url.pathname === '/app.js' || url.pathname === '/styles.css') {
-      return serveStatic(req, res, url.pathname.slice(1));
+      return serveStatic(req, res, url.pathname.slice(1), 'no-store');
     }
     if (url.pathname === '/manifest.webmanifest') {
       return sendBuffer(res, 200, Buffer.from(manifest(), 'utf8'), MIME['.webmanifest'], 'no-cache');
@@ -2348,8 +2438,30 @@ const server = http.createServer(async (req, res) => {
   }
 });
 
+function dbErrorPage() {
+  const problem = dbProblem() || 'خطأ غير معروف';
+  return `<!doctype html><html lang="ar" dir="rtl"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1"><title>${APP_NAME} — مشكلة في قاعدة البيانات</title>
+<style>body{font-family:system-ui,Tahoma,sans-serif;background:#f7f5fb;color:#1d1626;margin:0;padding:28px;line-height:1.7}
+.box{max-width:560px;margin:8vh auto;background:#fff;border:1px solid #e8e1f1;border-radius:18px;padding:22px}
+h1{font-size:19px;margin:0 0 10px}p{margin:0 0 10px;font-size:14px}
+code{background:#f0ebf8;padding:2px 6px;border-radius:6px;direction:ltr;display:inline-block}
+.small{color:#6f6480;font-size:12.5px}</style></head><body><div class="box">
+<h1>التطبيق شغال، بس قاعدة البيانات مش متوصلة</h1>
+<p>${problem}</p>
+<p class="small">اتأكد إن المتغير <code>DATABASE_URL</code> متسجل في إعدادات الاستضافة بالقيمة الصح، وبعدها اعمل إعادة نشر.
+لو المتغير موجود، يبقى قاعدة البيانات نفسها واقفة أو اللينك انتهت صلاحيته.</p>
+<p class="small">نسخة ${APP_VERSION}</p>
+</div></body></html>`;
+}
+
 async function main() {
-  await store.init();
+  try {
+    await store.init();
+  } catch (err) {
+    appState.dbError = err.message || String(err);
+    console.error('\n[خطأ] قاعدة البيانات مش شغالة:', appState.dbError, '\n');
+  }
   server.listen(PORT, () => {
     console.log(`\n  ${APP_NAME} شغّال على المنفذ ${PORT}`);
     console.log(`  التخزين: ${store.kind}${store.durable ? ' (محفوظ دائمًا)' : ' (مؤقت — يُفقد عند إعادة التشغيل)'}\n`);
