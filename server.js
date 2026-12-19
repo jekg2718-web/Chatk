@@ -15,7 +15,7 @@ const DATA_DIR = process.env.DATA_DIR || path.join(__dirname, 'data');
 const DATABASE_URL = process.env.DATABASE_URL || '';
 const APP_NAME = process.env.APP_NAME || 'شاتك';   // الاسم اللي يظهر في الواجهة
 const APP_SLUG = 'Chatk';                         // الاسم الإنجليزي (الريبو والمانيفست)
-const APP_VERSION = '2.8';                        // يظهر في الشاشة عشان نتأكد إن آخر نسخة هي اللي شغالة
+const APP_VERSION = '3.0';                        // يظهر في الشاشة عشان نتأكد إن آخر نسخة هي اللي شغالة
 const SIGNUP_CODE = process.env.SIGNUP_CODE || ''; // اختياري: لو حطيته، التسجيل يحتاج كود دعوة
 
 const MAX_BODY = 4000;             // أقصى طول للرسالة النصية
@@ -383,6 +383,24 @@ function createFileStore() {
       u.bio = String(bio || '').slice(0, MAX_BIO);
       save();
       return pubUser(u);
+    },
+
+    async deleteAccount(userId) {
+      db.messages = db.messages.filter((m) => m.from !== userId);
+      db.reactions = db.reactions.filter((r) => r.userId !== userId);
+      db.chatPrefs = db.chatPrefs.filter((p) => p.userId !== userId);
+      db.hides = db.hides.filter((h) => h.userId !== userId && h.peerId !== userId);
+      db.blocks = db.blocks.filter((b) => b.blockerId !== userId && b.blockedId !== userId);
+      db.requests = db.requests.filter((r) => r.fromId !== userId && r.toId !== userId);
+      db.pushSubs = db.pushSubs.filter((s) => s.userId !== userId);
+      db.groupReads = db.groupReads.filter((g) => g.userId !== userId);
+      db.groupMembers = db.groupMembers.filter((g) => g.userId !== userId);
+      db.chatGroups = db.chatGroups.filter((g) => g.ownerId !== userId);
+      db.media = db.media.filter((m) => m.ownerId !== userId);
+      db.sessions = db.sessions.filter((s) => s.userId !== userId);
+      db.users = db.users.filter((u) => u.id !== userId);
+      save();
+      return true;
     },
 
     async setAvatar(userId, mediaId) {
@@ -1279,6 +1297,31 @@ function createPostgresStore(connectionString) {
       return pubUserRow(res.rows[0]);
     },
 
+    async deleteAccount(userId) {
+      await q('BEGIN');
+      try {
+        await q('DELETE FROM reactions WHERE user_id = $1', [userId]);
+        await q('DELETE FROM reactions WHERE message_id IN (SELECT id FROM messages WHERE sender_id = $1)', [userId]);
+        await q('DELETE FROM messages WHERE sender_id = $1', [userId]);
+        await q('DELETE FROM chat_prefs WHERE user_id = $1', [userId]);
+        await q('DELETE FROM chat_hides WHERE user_id = $1 OR peer_id = $1', [userId]);
+        await q('DELETE FROM blocks WHERE blocker_id = $1 OR blocked_id = $1', [userId]);
+        await q('DELETE FROM dm_requests WHERE from_id = $1 OR to_id = $1', [userId]);
+        await q('DELETE FROM push_subs WHERE user_id = $1', [userId]);
+        await q('DELETE FROM group_reads WHERE user_id = $1', [userId]);
+        await q('DELETE FROM group_members WHERE user_id = $1', [userId]);
+        await q('DELETE FROM chat_groups WHERE owner_id = $1', [userId]);
+        await q('DELETE FROM media WHERE owner_id = $1', [userId]);
+        await q('DELETE FROM sessions WHERE user_id = $1', [userId]);
+        await q('DELETE FROM users WHERE id = $1', [userId]);
+        await q('COMMIT');
+      } catch (err) {
+        await q('ROLLBACK');
+        throw err;
+      }
+      return true;
+    },
+
     async setAvatar(userId, mediaId) {
       const res = await q('UPDATE users SET avatar_id = $2 WHERE id = $1 RETURNING *', [userId, mediaId]);
       return pubUserRow(res.rows[0]);
@@ -2069,7 +2112,10 @@ async function ensureVapidKeys() {
   }
 }
 
+const PUSH_ENABLED = false; // 2.9: الإشعارات اتشالت بالكامل
+
 function pushStatus() {
+  if (!PUSH_ENABLED) return { enabled: false, reason: '' };
   if (!loadWebpush()) return { enabled: false, reason: webpushError };
   if (!vapidPublic || !vapidPrivate) {
     return {
@@ -2636,6 +2682,16 @@ async function handleAPI(req, res, url) {
     const body = await readBody(req);
     const user = await store.updateProfile(me.id, { bio: String(body.bio || '') });
     return sendJSON(res, 200, { user });
+  }
+
+  if (route === '/api/account/delete' && method === 'POST') {
+    const body = await readBody(req);
+    if (!body || body.confirm !== true) {
+      return sendJSON(res, 400, { error: 'confirm_required', message: 'محتاج تأكيد الحذف' });
+    }
+    await store.deleteAccount(me.id);
+    res.setHeader('Set-Cookie', sessionCookie(req, '', 0));
+    return sendJSON(res, 200, { ok: true });
   }
 
   if (route === '/api/profile/avatar' && method === 'POST') {

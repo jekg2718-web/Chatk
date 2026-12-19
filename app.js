@@ -396,7 +396,7 @@ function enterApp(data) {
   connectStream();
   startHeartbeat();
   registerServiceWorker();
-  initPush();
+  // 2.9: الإشعارات اتشالت
   if (lockConfig()) showLock();
 }
 
@@ -1360,6 +1360,7 @@ function applyProfileActions(isMe) {
   show('profile-unblock', !isMe && rel.status === 'blocked_by_me');
   show('profile-block', !isMe && (rel.status === 'can_message' || rel.status === 'pending_out'));
   show('profile-logout', isMe);
+  show('profile-delete-account', isMe);
   show('wallpaper-row', isMe);
   show('lock-row', isMe);
 
@@ -2501,7 +2502,8 @@ async function subscribePush(reg, ask) {
   }
 }
 
-$('#push-enable').addEventListener('click', async () => {
+const pushEnableBtn = document.getElementById('push-enable');
+if (pushEnableBtn) pushEnableBtn.addEventListener('click', async () => {
   if (!state.push || !state.push.enabled) {
     openSheet('sheet-push');
     return;
@@ -2518,7 +2520,8 @@ $('#push-enable').addEventListener('click', async () => {
   }
 });
 
-$('#push-allow').addEventListener('click', async () => {
+const pushAllowBtn = document.getElementById('push-allow');
+if (pushAllowBtn) pushAllowBtn.addEventListener('click', async () => {
   const reg = await navigator.serviceWorker.ready.catch(() => null);
   if (!reg) {
     toast('المتصفح لسه بيسجّل التطبيق — جرّب تاني');
@@ -2980,4 +2983,24 @@ async function runMessageSearch(q) {
   const pr = v.play();
   if (pr && pr.catch) pr.catch(hide);
   setTimeout(hide, 6000);
+})();
+
+/* ================= 3.0: حذف الحساب ================= */
+(function wireDeleteAccount() {
+  const btn = document.getElementById('profile-delete-account');
+  if (!btn) return;
+  btn.addEventListener('click', async () => {
+    if (!confirm('حذف الحساب نهائيًا؟ كل رسايلك ومحادثاتك هتتشال ومش هترجع.')) return;
+    if (!confirm('متأكد؟ ده آخر تأكيد.')) return;
+    btn.disabled = true;
+    try {
+      await api('/api/account/delete', { method: 'POST', body: { confirm: true } });
+    } catch (err) {
+      btn.disabled = false;
+      toast(err.message || 'مش قادر يحذف الحساب');
+      return;
+    }
+    setToken('');
+    location.reload();
+  });
 })();
