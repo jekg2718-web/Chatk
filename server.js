@@ -3193,7 +3193,7 @@ async function handleAPI(req, res, url) {
 
 const STATIC_FILES = ['index.html', 'app.js', 'styles.css', 'splash.mp4'];
 
-const ASSETLINKS = JSON.stringify({ relation: ['delegate_permission/common.handle_all_urls'], target: { namespace: 'android_app', package_name: 'xyz.ethiodeploy.chatk', sha256_cert_fingerprints: ['4AA4014437A6640BFCFB92783EF65DBFD350DCBD3D85087B6871B6CA4D822D30'] } }, null, 2);
+const ASSETLINKS = JSON.stringify([{ relation: ['delegate_permission/common.handle_all_urls'], target: { namespace: 'android_app', package_name: 'xyz.ethiodeploy.chatk', sha256_cert_fingerprints: ['4AA4014437A6640BFCFB92783EF65DBFD350DCBD3D85087B6871B6CA4D822D30'] } }], null, 2);
 
 const ASSETS = {
   '/icon-192.png': 'icon-192.png',
