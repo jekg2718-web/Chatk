@@ -15,7 +15,7 @@ const DATA_DIR = process.env.DATA_DIR || path.join(__dirname, 'data');
 const DATABASE_URL = process.env.DATABASE_URL || '';
 const APP_NAME = process.env.APP_NAME || 'شاتك';   // الاسم اللي يظهر في الواجهة
 const APP_SLUG = 'Chatk';                         // الاسم الإنجليزي (الريبو والمانيفست)
-const APP_VERSION = '2.1';                        // يظهر في الشاشة عشان نتأكد إن آخر نسخة هي اللي شغالة
+const APP_VERSION = '2.6';                        // يظهر في الشاشة عشان نتأكد إن آخر نسخة هي اللي شغالة
 const SIGNUP_CODE = process.env.SIGNUP_CODE || ''; // اختياري: لو حطيته، التسجيل يحتاج كود دعوة
 
 const MAX_BODY = 4000;             // أقصى طول للرسالة النصية
@@ -137,8 +137,17 @@ function pubMessage(m) {
     at: m.at,
     readAt: m.readAt || null,
     deleted,
+    replyToId: deleted ? null : m.replyToId || null,
+    replyTo: deleted ? null : m.replyTo || null,
+    editedAt: deleted ? null : m.editedAt || null,
+    edited: deleted ? false : !!m.editedAt,
+    reactions: deleted ? [] : m.reactions || [],
   };
 }
+
+// تفاعلات مسموحة بس (قائمة ثابتة زي أي ماسنجر)
+const REACTIONS = ['👍', '❤️', '😂', '😮', '😢', '🙏'];
+const MAX_EDIT_BODY = 4000;
 
 /* فلترة المحادثات: المحظور والمخفي */
 function filterChatEntries(entries, blocks, hides, userId) {
@@ -159,7 +168,7 @@ function filterChatEntries(entries, blocks, hides, userId) {
   });
 }
 
-function makeChatEntry({ type, id, peer, group, last, unread }) {
+function makeChatEntry({ type, id, peer, group, last, unread, muted, archived }) {
   const entry = {
     key: type === 'group' ? groupKey(id) : 'dm:' + id,
     type,
@@ -175,6 +184,8 @@ function makeChatEntry({ type, id, peer, group, last, unread }) {
         }
       : null,
     unread: unread || 0,
+    muted: !!muted,
+    archived: !!archived,
     sortId: last ? last.id : 0,
   };
   if (type === 'dm') entry.peer = peer;
@@ -201,6 +212,10 @@ function createFileStore() {
     requests: [],
     blocks: [],
     hides: [],
+    chatPrefs: [],
+    pushSubs: [],
+    reactions: [],
+    settings: {},
   };
   let timer = null;
   let writing = false;
@@ -222,6 +237,10 @@ function createFileStore() {
         db.requests = parsed.requests || [];
         db.blocks = parsed.blocks || [];
         db.hides = parsed.hides || [];
+        db.chatPrefs = parsed.chatPrefs || [];
+        db.pushSubs = parsed.pushSubs || [];
+        db.reactions = parsed.reactions || [];
+        db.settings = parsed.settings || {};
       }
     } catch (err) {
       console.error('[store] تعذّر قراءة الملف، سنبدأ بقاعدة فارغة:', err.message);
@@ -236,6 +255,11 @@ function createFileStore() {
       if (m.groupId === undefined) m.groupId = null;
       if (m.mediaId === undefined) m.mediaId = null;
       if (m.deletedAt === undefined) m.deletedAt = null;
+      if (m.replyToId === undefined) m.replyToId = null;
+      if (m.editedAt === undefined) m.editedAt = null;
+    }
+    for (const g of db.chatGroups) {
+      if (g.photo === undefined) g.photo = null;
     }
   }
 
@@ -272,6 +296,29 @@ function createFileStore() {
   const userById = (id) => db.users.find((u) => u.id === id);
   const isMember = (groupId, userId) =>
     db.groupMembers.some((gm) => gm.groupId === groupId && gm.userId === userId);
+
+  // الرد على رسالة: بنجيب ملخص الرسالة اللي اترد عليها مع كل رسالة
+  const replyOf = (id) => {
+    if (!id) return null;
+    const q = db.messages.find((x) => x.id === id);
+    if (!q) return null;
+    return {
+      id: q.id,
+      from: q.from,
+      kind: q.deletedAt ? 'deleted' : q.kind || 'text',
+      body: q.deletedAt ? '' : q.body || '',
+    };
+  };
+  const reactionsOf = (id) =>
+    db.reactions
+      .filter((r) => r.messageId === id)
+      .map((r) => ({ user: r.userId, emoji: r.emoji }));
+  const msgOut = (m) => {
+    const out = pubMessage(m);
+    out.replyTo = m.deletedAt ? null : replyOf(m.replyToId);
+    out.reactions = m.deletedAt ? [] : reactionsOf(m.id);
+    return out;
+  };
 
   return {
     kind: 'file',
@@ -367,7 +414,7 @@ function createFileStore() {
 
     /* ------------------------------ الرسايل ------------------------------ */
 
-    async createMessage({ senderId, recipientId, groupId, kind, body, mediaId }) {
+    async createMessage({ senderId, recipientId, groupId, kind, body, mediaId, replyToId }) {
       db.seq += 1;
       const msg = {
         id: db.seq,
@@ -377,13 +424,15 @@ function createFileStore() {
         kind: kind || 'text',
         body: body || '',
         mediaId: mediaId || null,
+        replyToId: replyToId || null,
         at: nowISO(),
         readAt: null,
         deletedAt: null,
+        editedAt: null,
       };
       db.messages.push(msg);
       save();
-      return pubMessage(msg);
+      return msgOut(msg);
     },
 
     async listDirectMessages(userId, peerId, beforeId, limit) {
@@ -393,12 +442,12 @@ function createFileStore() {
           ((m.from === userId && m.to === peerId) || (m.from === peerId && m.to === userId)) &&
           (!beforeId || m.id < beforeId)
       );
-      return rows.slice(-limit).map(pubMessage);
+      return rows.slice(-limit).map(msgOut);
     },
 
     async listGroupMessages(groupId, beforeId, limit) {
       const rows = db.messages.filter((m) => m.groupId === groupId && (!beforeId || m.id < beforeId));
-      return rows.slice(-limit).map(pubMessage);
+      return rows.slice(-limit).map(msgOut);
     },
 
     async markRead(userId, peerId) {
@@ -453,7 +502,7 @@ function createFileStore() {
         .filter((gm) => gm.groupId === groupId)
         .map((gm) => pubUser(userById(gm.userId)))
         .filter(Boolean);
-      return { id: g.id, name: g.name, ownerId: g.ownerId, createdAt: g.createdAt, members };
+      return { id: g.id, name: g.name, ownerId: g.ownerId, createdAt: g.createdAt, photo: g.photo || null, members };
     },
 
     async addGroupMembers(groupId, userIds) {
@@ -474,6 +523,20 @@ function createFileStore() {
       db.groupMembers = db.groupMembers.filter((gm) => !(gm.groupId === groupId && gm.userId === userId));
       save();
       return true;
+    },
+
+    async removeGroupMember(groupId, userId) {
+      db.groupMembers = db.groupMembers.filter((gm) => !(gm.groupId === groupId && gm.userId === userId));
+      save();
+      return this.getGroup(groupId);
+    },
+
+    async setGroupPhoto(groupId, mediaId) {
+      const g = db.chatGroups.find((x) => x.id === groupId);
+      if (!g) return null;
+      g.photo = mediaId || null;
+      save();
+      return this.getGroup(groupId);
     },
 
     async listGroupsForUser(userId) {
@@ -531,11 +594,20 @@ function createFileStore() {
           makeChatEntry({
             type: 'group',
             id: g.id,
-            group: { id: g.id, name: g.name, ownerId: g.ownerId, memberCount },
+            group: { id: g.id, name: g.name, ownerId: g.ownerId, memberCount, photo: g.photo || null },
             last: e.last,
             unread,
           })
         );
+      }
+
+      const prefs = await this.getChatPrefs(userId);
+      for (const entry of entries) {
+        const pref = prefs[entry.key];
+        if (pref) {
+          entry.muted = !!pref.muted;
+          entry.archived = !!pref.archived;
+        }
       }
 
       const filtered = filterChatEntries(entries, db.blocks, db.hides.filter((h) => h.userId === userId), userId);
@@ -545,7 +617,113 @@ function createFileStore() {
 
     async countUnread(userId) {
       const chats = await this.listChats(userId);
-      return chats.reduce((sum, chat) => sum + (chat.unread || 0), 0);
+      return chats.reduce((sum, chat) => sum + (chat.muted ? 0 : chat.unread || 0), 0);
+    },
+
+    /* ------------------------ كتم وأرشفة المحادثات ------------------------ */
+
+    /* ------------------------ إعدادات السيرفر ------------------------ */
+
+    async getSetting(key) {
+      return db.settings && db.settings[key] ? String(db.settings[key]) : null;
+    },
+
+    async setSettingIfAbsent(key, value) {
+      if (!db.settings) db.settings = {};
+      if (!db.settings[key]) {
+        db.settings[key] = String(value);
+        save();
+      }
+      return db.settings[key];
+    },
+
+    async getChatPrefs(userId) {
+      const map = {};
+      for (const p of db.chatPrefs) {
+        if (p.userId === userId) map[p.key] = { muted: !!p.muted, archived: !!p.archived };
+      }
+      return map;
+    },
+
+    async setChatPref({ userId, key, muted, archived }) {
+      let rec = db.chatPrefs.find((p) => p.userId === userId && p.key === key);
+      if (!rec) {
+        rec = { userId, key, muted: false, archived: false };
+        db.chatPrefs.push(rec);
+      }
+      if (typeof muted === 'boolean') rec.muted = muted;
+      if (typeof archived === 'boolean') rec.archived = archived;
+      save();
+      return { key, muted: !!rec.muted, archived: !!rec.archived };
+    },
+
+    /* ------------------------ بحث في الرسايل ------------------------ */
+
+    async searchMessages(userId, query, limit = 40) {
+      const needle = String(query || '').toLowerCase();
+      if (!needle) return [];
+      const myGroups = new Set(
+        db.groupMembers.filter((gm) => gm.userId === userId).map((gm) => gm.groupId)
+      );
+      const out = [];
+      for (let i = db.messages.length - 1; i >= 0 && out.length < limit; i--) {
+        const m = db.messages[i];
+        if (m.deletedAt || m.kind !== 'text') continue;
+        if (!String(m.body || '').toLowerCase().includes(needle)) continue;
+        const isGroup = !!m.groupId;
+        if (isGroup) {
+          if (!myGroups.has(m.groupId)) continue;
+        } else if (m.from !== userId && m.to !== userId) {
+          continue;
+        }
+        const peerId = isGroup ? null : m.from === userId ? m.to : m.from;
+        const sender = userById(m.from);
+        const peer = peerId ? userById(peerId) : null;
+        const group = isGroup ? db.chatGroups.find((g) => g.id === m.groupId) : null;
+        out.push({
+          id: m.id,
+          kind: m.kind,
+          body: m.body || '',
+          at: m.at,
+          from: m.from,
+          fromName: sender ? sender.displayName || sender.username : '',
+          convKey: isGroup ? 'g:' + m.groupId : 'dm:' + peerId,
+          chatType: isGroup ? 'group' : 'dm',
+          chatId: isGroup ? m.groupId : peerId,
+          peerName: peer ? peer.displayName || peer.username : '',
+          peerUsername: peer ? peer.username : '',
+          groupName: group ? group.name : '',
+        });
+      }
+      return out;
+    },
+
+    /* ------------------------ اشتراكات الإشعارات ------------------------ */
+
+    async savePushSub({ userId, endpoint, p256dh, auth, ua }) {
+      const existing = db.pushSubs.find((s) => s.endpoint === endpoint);
+      if (existing) {
+        existing.userId = userId;
+        existing.p256dh = p256dh;
+        existing.auth = auth;
+        existing.ua = ua || '';
+        save();
+        return existing;
+      }
+      const rec = { id: newId(), userId, endpoint, p256dh, auth, ua: ua || '', createdAt: nowISO() };
+      db.pushSubs.push(rec);
+      save();
+      return rec;
+    },
+
+    async deletePushSub(endpoint) {
+      db.pushSubs = db.pushSubs.filter((s) => s.endpoint !== endpoint);
+      save();
+      return true;
+    },
+
+    async listPushSubs(userId) {
+      return db.pushSubs.filter((s) => s.userId === userId).map((s) => ({ ...s }));
     },
 
     /* ------------------------ طلبات المراسلة ------------------------ */
@@ -667,14 +845,58 @@ function createFileStore() {
     },
 
     async hideChat(userId, peerId, upToId) {
-      let rec = db.hides.find((h) => h.userId === userId && h.peerId === peerId);
-      if (!rec) {
-        rec = { userId, peerId, upToId: 0 };
-        db.hides.push(rec);
+      const existing = db.hides.find((h) => h.userId === userId && h.peerId === peerId);
+      if (existing) {
+        if (upToId > existing.upToId) existing.upToId = upToId;
+      } else {
+        db.hides.push({ userId, peerId, upToId });
       }
-      if (upToId > rec.upToId) rec.upToId = upToId;
       save();
       return true;
+    },
+
+    async unhideChat(userId, peerId) {
+      db.hides = db.hides.filter((h) => !(h.userId === userId && h.peerId === peerId));
+      save();
+      return true;
+    },
+
+    // المحادثات المخفية اللي لسه مخفية فعلًا (مجاش فيها رسالة جديدة بعد الحذف)
+    async listHiddenChats(userId) {
+      const out = [];
+      for (const hide of db.hides.filter((h) => h.userId === userId)) {
+        const peer = userById(hide.peerId);
+        if (!peer) continue;
+        const blocked = db.blocks.some(
+          (b) =>
+            (b.blockerId === userId && b.blockedId === hide.peerId) ||
+            (b.blockerId === hide.peerId && b.blockedId === userId)
+        );
+        if (blocked) continue;
+        const last = db.messages
+          .filter(
+            (m) =>
+              !m.groupId &&
+              ((m.from === userId && m.to === hide.peerId) || (m.from === hide.peerId && m.to === userId))
+          )
+          .reduce((acc, m) => (!acc || m.id > acc.id ? m : acc), null);
+        if (last && last.id > hide.upToId) continue; // رجعت تظهر خلاص
+        out.push({
+          peer: pubUser(peer),
+          upToId: hide.upToId,
+          last: last
+            ? {
+                id: last.id,
+                from: last.from,
+                kind: last.deletedAt ? 'deleted' : last.kind || 'text',
+                body: last.body || '',
+                at: last.at,
+              }
+            : null,
+        });
+      }
+      out.sort((a, b) => (b.last ? b.last.id : 0) - (a.last ? a.last.id : 0));
+      return out;
     },
 
     async getHides(userId) {
@@ -689,7 +911,7 @@ function createFileStore() {
 
     async getMessage(id) {
       const m = db.messages.find((x) => x.id === Number(id));
-      return m ? pubMessage(m) : null;
+      return m ? msgOut(m) : null;
     },
 
     async deleteMessage(id, userId) {
@@ -699,8 +921,34 @@ function createFileStore() {
       m.deletedAt = nowISO();
       m.body = '';
       m.mediaId = null;
+      db.reactions = db.reactions.filter((r) => r.messageId !== m.id);
       save();
-      return pubMessage(m);
+      return msgOut(m);
+    },
+
+    async setReaction(messageId, userId, emoji) {
+      const id = Number(messageId);
+      const existing = db.reactions.find((r) => r.messageId === id && r.userId === userId);
+      if (existing) {
+        if (existing.emoji === emoji) db.reactions = db.reactions.filter((r) => r !== existing);
+        else existing.emoji = emoji;
+      } else {
+        db.reactions.push({ messageId: id, userId, emoji, createdAt: nowISO() });
+      }
+      save();
+      return reactionsOf(id);
+    },
+
+    async editMessage(id, userId, body) {
+      const m = db.messages.find((x) => x.id === Number(id));
+      if (!m) return null;
+      if (m.from !== userId) return { error: 'not_owner' };
+      if (m.deletedAt) return { error: 'deleted' };
+      if ((m.kind || 'text') !== 'text') return { error: 'not_text' };
+      m.body = String(body || '');
+      m.editedAt = nowISO();
+      save();
+      return msgOut(m);
     },
 
     /* ------------------------------ الميديا ------------------------------ */
@@ -785,18 +1033,47 @@ function createPostgresStore(connectionString) {
 
   const iso = (value) => (value instanceof Date ? value.toISOString() : value || null);
 
-  const toMsg = (row) => ({
-    id: Number(row.id),
-    from: row.sender_id,
-    to: row.recipient_id || null,
-    groupId: row.group_id || null,
-    kind: row.deleted_at ? 'deleted' : row.kind || 'text',
-    body: row.deleted_at ? '' : row.body || '',
-    mediaId: row.deleted_at ? null : row.media_id || null,
-    at: iso(row.created_at),
-    readAt: iso(row.read_at),
-    deleted: !!row.deleted_at,
-  });
+  const toMsg = (row) => {
+    const hasReply = row.reply_from !== undefined && row.reply_from !== null;
+    return {
+      id: Number(row.id),
+      from: row.sender_id,
+      to: row.recipient_id || null,
+      groupId: row.group_id || null,
+      kind: row.deleted_at ? 'deleted' : row.kind || 'text',
+      body: row.deleted_at ? '' : row.body || '',
+      mediaId: row.deleted_at ? null : row.media_id || null,
+      at: iso(row.created_at),
+      readAt: iso(row.read_at),
+      deleted: !!row.deleted_at,
+      editedAt: iso(row.edited_at),
+      edited: !!row.edited_at,
+      replyToId: row.reply_to_id ? Number(row.reply_to_id) : null,
+      replyTo:
+        hasReply && !row.deleted_at
+          ? {
+              id: Number(row.reply_to_id),
+              from: row.reply_from,
+              kind: row.reply_deleted ? 'deleted' : row.reply_kind || 'text',
+              body: row.reply_deleted ? '' : row.reply_body || '',
+            }
+          : null,
+    };
+  };
+
+  const attachReactions = async (msgs) => {
+    const ids = msgs.map((m) => m.id).filter(Boolean);
+    if (!ids.length) return msgs;
+    const res = await q('SELECT message_id, user_id, emoji FROM reactions WHERE message_id = ANY($1) ORDER BY created_at ASC', [ids]);
+    const map = {};
+    for (const row of res.rows) {
+      const key = Number(row.message_id);
+      if (!map[key]) map[key] = [];
+      map[key].push({ user: row.user_id, emoji: row.emoji });
+    }
+    for (const m of msgs) m.reactions = map[m.id] || [];
+    return msgs;
+  };
 
   const mapReq = (row) =>
     row
@@ -908,6 +1185,45 @@ function createPostgresStore(connectionString) {
           up_to_id BIGINT NOT NULL DEFAULT 0,
           PRIMARY KEY (user_id, peer_id)
         );
+
+        ALTER TABLE messages ADD COLUMN IF NOT EXISTS reply_to_id BIGINT;
+        ALTER TABLE chat_groups ADD COLUMN IF NOT EXISTS photo_id TEXT;
+        ALTER TABLE messages ADD COLUMN IF NOT EXISTS edited_at TIMESTAMPTZ;
+
+        CREATE TABLE IF NOT EXISTS app_settings (
+          key TEXT PRIMARY KEY,
+          value TEXT NOT NULL,
+          created_at TIMESTAMPTZ NOT NULL DEFAULT now()
+        );
+
+        CREATE TABLE IF NOT EXISTS reactions (
+          message_id BIGINT NOT NULL,
+          user_id TEXT NOT NULL,
+          emoji TEXT NOT NULL,
+          created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+          PRIMARY KEY (message_id, user_id)
+        );
+        CREATE INDEX IF NOT EXISTS reactions_message_idx ON reactions (message_id);
+
+        CREATE TABLE IF NOT EXISTS chat_prefs (
+          user_id TEXT NOT NULL,
+          conv_key TEXT NOT NULL,
+          muted BOOLEAN NOT NULL DEFAULT false,
+          archived BOOLEAN NOT NULL DEFAULT false,
+          updated_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+          PRIMARY KEY (user_id, conv_key)
+        );
+
+        CREATE TABLE IF NOT EXISTS push_subs (
+          id TEXT PRIMARY KEY,
+          user_id TEXT NOT NULL,
+          endpoint TEXT NOT NULL UNIQUE,
+          p256dh TEXT NOT NULL,
+          auth TEXT NOT NULL,
+          ua TEXT,
+          created_at TIMESTAMPTZ NOT NULL DEFAULT now()
+        );
+        CREATE INDEX IF NOT EXISTS push_subs_user_idx ON push_subs (user_id);
       `);
       console.log('[pg] الجداول جاهزة');
     },
@@ -986,13 +1302,15 @@ function createPostgresStore(connectionString) {
 
     /* ------------------------------ الرسايل ------------------------------ */
 
-    async createMessage({ senderId, recipientId, groupId, kind, body, mediaId }) {
+    async createMessage({ senderId, recipientId, groupId, kind, body, mediaId, replyToId }) {
       const res = await q(
-        `INSERT INTO messages (sender_id, recipient_id, group_id, kind, body, media_id)
-         VALUES ($1, $2, $3, $4, $5, $6) RETURNING *`,
-        [senderId, recipientId || null, groupId || null, kind || 'text', body || '', mediaId || null]
+        `INSERT INTO messages (sender_id, recipient_id, group_id, kind, body, media_id, reply_to_id)
+         VALUES ($1, $2, $3, $4, $5, $6, $7) RETURNING *`,
+        [senderId, recipientId || null, groupId || null, kind || 'text', body || '', mediaId || null, replyToId || null]
       );
-      return toMsg(res.rows[0]);
+      const msg = toMsg(res.rows[0]);
+      const fresh = await this.getMessage(msg.id);
+      return fresh || msg;
     },
 
     async listDirectMessages(userId, peerId, beforeId, limit) {
@@ -1004,12 +1322,16 @@ function createPostgresStore(connectionString) {
       }
       params.push(limit);
       const res = await q(
-        `SELECT * FROM (
+        `SELECT t.*, r.sender_id AS reply_from, r.kind AS reply_kind, r.body AS reply_body,
+                (r.deleted_at IS NOT NULL) AS reply_deleted
+         FROM (
            SELECT * FROM messages WHERE ${where} ORDER BY id DESC LIMIT $${params.length}
-         ) t ORDER BY id ASC`,
+         ) t
+         LEFT JOIN messages r ON r.id = t.reply_to_id
+         ORDER BY t.id ASC`,
         params
       );
-      return res.rows.map(toMsg);
+      return attachReactions(res.rows.map(toMsg));
     },
 
     async listGroupMessages(groupId, beforeId, limit) {
@@ -1021,12 +1343,16 @@ function createPostgresStore(connectionString) {
       }
       params.push(limit);
       const res = await q(
-        `SELECT * FROM (
+        `SELECT t.*, r.sender_id AS reply_from, r.kind AS reply_kind, r.body AS reply_body,
+                (r.deleted_at IS NOT NULL) AS reply_deleted
+         FROM (
            SELECT * FROM messages WHERE ${where} ORDER BY id DESC LIMIT $${params.length}
-         ) t ORDER BY id ASC`,
+         ) t
+         LEFT JOIN messages r ON r.id = t.reply_to_id
+         ORDER BY t.id ASC`,
         params
       );
-      return res.rows.map(toMsg);
+      return attachReactions(res.rows.map(toMsg));
     },
 
     async markRead(userId, peerId) {
@@ -1085,6 +1411,7 @@ function createPostgresStore(connectionString) {
         name: row.name,
         ownerId: row.owner_id,
         createdAt: row.created_at instanceof Date ? row.created_at.toISOString() : row.created_at,
+        photo: row.photo_id || null,
         members: members.rows.map(pubUserRow),
       };
     },
@@ -1109,6 +1436,16 @@ function createPostgresStore(connectionString) {
     async leaveGroup(groupId, userId) {
       await q('DELETE FROM group_members WHERE group_id = $1 AND user_id = $2', [groupId, userId]);
       return true;
+    },
+
+    async removeGroupMember(groupId, userId) {
+      await q('DELETE FROM group_members WHERE group_id = $1 AND user_id = $2', [groupId, userId]);
+      return this.getGroup(groupId);
+    },
+
+    async setGroupPhoto(groupId, mediaId) {
+      await q('UPDATE chat_groups SET photo_id = $2 WHERE id = $1', [groupId, mediaId || null]);
+      return this.getGroup(groupId);
     },
 
     async listGroupsForUser(userId) {
@@ -1182,7 +1519,7 @@ function createPostgresStore(connectionString) {
       }
 
       const groups = await q(
-        `SELECT g.id, g.name, g.owner_id,
+        `SELECT g.id, g.name, g.owner_id, g.photo_id,
                 lm.id AS last_id, lm.sender_id AS last_from, lm.body AS last_body,
                 lm.kind AS last_kind, lm.created_at AS last_at, lm.deleted_at AS last_deleted,
                 (SELECT count(*)::int FROM messages m2
@@ -1203,7 +1540,7 @@ function createPostgresStore(connectionString) {
           makeChatEntry({
             type: 'group',
             id: row.id,
-            group: { id: row.id, name: row.name, ownerId: row.owner_id, memberCount: row.member_count },
+            group: { id: row.id, name: row.name, ownerId: row.owner_id, memberCount: row.member_count, photo: row.photo_id || null },
             last: row.last_id
               ? {
                   id: Number(row.last_id),
@@ -1219,6 +1556,15 @@ function createPostgresStore(connectionString) {
         );
       }
 
+      const prefs = await this.getChatPrefs(userId);
+      for (const entry of entries) {
+        const pref = prefs[entry.key];
+        if (pref) {
+          entry.muted = !!pref.muted;
+          entry.archived = !!pref.archived;
+        }
+      }
+
       const blocks = await this.getBlocks(userId);
       const hides = await this.getHides(userId);
       const filtered = filterChatEntries(entries, blocks, hides, userId);
@@ -1228,7 +1574,123 @@ function createPostgresStore(connectionString) {
 
     async countUnread(userId) {
       const chats = await this.listChats(userId);
-      return chats.reduce((sum, chat) => sum + (chat.unread || 0), 0);
+      return chats.reduce((sum, chat) => sum + (chat.muted ? 0 : chat.unread || 0), 0);
+    },
+
+    /* ------------------------ كتم وأرشفة المحادثات ------------------------ */
+
+    /* ------------------------ إعدادات السيرفر ------------------------ */
+
+    async getSetting(key) {
+      const res = await q('SELECT value FROM app_settings WHERE key = $1', [key]);
+      return res.rows[0] ? String(res.rows[0].value) : null;
+    },
+
+    async setSettingIfAbsent(key, value) {
+      await q('INSERT INTO app_settings (key, value) VALUES ($1, $2) ON CONFLICT (key) DO NOTHING', [
+        key,
+        String(value),
+      ]);
+      const res = await q('SELECT value FROM app_settings WHERE key = $1', [key]);
+      return res.rows[0] ? String(res.rows[0].value) : String(value);
+    },
+
+    async getChatPrefs(userId) {
+      const res = await q('SELECT conv_key, muted, archived FROM chat_prefs WHERE user_id = $1', [userId]);
+      const map = {};
+      for (const row of res.rows) map[row.conv_key] = { muted: row.muted, archived: row.archived };
+      return map;
+    },
+
+    async setChatPref({ userId, key, muted, archived }) {
+      const res = await q(
+        `INSERT INTO chat_prefs (user_id, conv_key, muted, archived)
+         VALUES ($1, $2, coalesce($3::boolean, false), coalesce($4::boolean, false))
+         ON CONFLICT (user_id, conv_key) DO UPDATE
+           SET muted = CASE WHEN $3::boolean IS NULL THEN chat_prefs.muted ELSE $3::boolean END,
+               archived = CASE WHEN $4::boolean IS NULL THEN chat_prefs.archived ELSE $4::boolean END,
+               updated_at = now()
+         RETURNING conv_key, muted, archived`,
+        [userId, key, typeof muted === 'boolean' ? muted : null, typeof archived === 'boolean' ? archived : null]
+      );
+      const row = res.rows[0];
+      return { key: row.conv_key, muted: row.muted, archived: row.archived };
+    },
+
+    /* ------------------------ بحث في الرسايل ------------------------ */
+
+    async searchMessages(userId, query, limit = 40) {
+      const needle = String(query || '').trim();
+      if (!needle) return [];
+      const like = '%' + needle.replace(/[%_\\]/g, (c) => '\\' + c) + '%';
+      const res = await q(
+        `SELECT m.id, m.sender_id, m.recipient_id, m.group_id, m.kind, m.body, m.created_at,
+                g.name AS group_name,
+                u.display_name AS sender_name, u.username AS sender_username,
+                pu.id AS peer_id, pu.display_name AS peer_name, pu.username AS peer_username
+         FROM messages m
+         LEFT JOIN chat_groups g ON g.id = m.group_id
+         LEFT JOIN users u ON u.id = m.sender_id
+         LEFT JOIN users pu ON pu.id = CASE WHEN m.group_id IS NULL
+              THEN (CASE WHEN m.sender_id = $1 THEN m.recipient_id ELSE m.sender_id END) END
+         WHERE m.deleted_at IS NULL AND m.kind = 'text' AND m.body ILIKE $2
+           AND (
+             (m.group_id IS NULL AND (m.sender_id = $1 OR m.recipient_id = $1))
+             OR (m.group_id IS NOT NULL AND EXISTS (
+                  SELECT 1 FROM group_members gm WHERE gm.group_id = m.group_id AND gm.user_id = $1))
+           )
+         ORDER BY m.id DESC
+         LIMIT $3`,
+        [userId, like, limit]
+      );
+      return res.rows.map((row) => {
+        const isGroup = !!row.group_id;
+        return {
+          id: Number(row.id),
+          kind: row.kind,
+          body: row.body || '',
+          at: iso(row.created_at),
+          from: row.sender_id,
+          fromName: row.sender_name || row.sender_username || '',
+          convKey: isGroup ? 'g:' + row.group_id : 'dm:' + row.peer_id,
+          chatType: isGroup ? 'group' : 'dm',
+          chatId: isGroup ? row.group_id : row.peer_id,
+          peerName: row.peer_name || row.peer_username || '',
+          peerUsername: row.peer_username || '',
+          groupName: row.group_name || '',
+        };
+      });
+    },
+
+    /* ------------------------ اشتراكات الإشعارات ------------------------ */
+
+    async savePushSub({ userId, endpoint, p256dh, auth, ua }) {
+      const res = await q(
+        `INSERT INTO push_subs (id, user_id, endpoint, p256dh, auth, ua)
+         VALUES ($1, $2, $3, $4, $5, $6)
+         ON CONFLICT (endpoint) DO UPDATE
+           SET user_id = EXCLUDED.user_id, p256dh = EXCLUDED.p256dh,
+               auth = EXCLUDED.auth, ua = EXCLUDED.ua
+         RETURNING *`,
+        [newId(), userId, endpoint, p256dh, auth, ua || '']
+      );
+      return res.rows[0];
+    },
+
+    async deletePushSub(endpoint) {
+      await q('DELETE FROM push_subs WHERE endpoint = $1', [endpoint]);
+      return true;
+    },
+
+    async listPushSubs(userId) {
+      const res = await q('SELECT * FROM push_subs WHERE user_id = $1', [userId]);
+      return res.rows.map((row) => ({
+        id: row.id,
+        userId: row.user_id,
+        endpoint: row.endpoint,
+        p256dh: row.p256dh,
+        auth: row.auth,
+      }));
     },
 
     /* ------------------------ طلبات المراسلة ------------------------ */
@@ -1386,6 +1848,58 @@ function createPostgresStore(connectionString) {
       return res.rows.map((row) => ({ userId: row.user_id, peerId: row.peer_id, upToId: Number(row.up_to_id) }));
     },
 
+    async unhideChat(userId, peerId) {
+      await q('DELETE FROM chat_hides WHERE user_id = $1 AND peer_id = $2', [userId, peerId]);
+      return true;
+    },
+
+    // المحادثات المخفية اللي لسه مخفية فعلًا (مجاش فيها رسالة جديدة بعد الحذف)
+    async listHiddenChats(userId) {
+      const res = await q(
+        `SELECT h.peer_id, h.up_to_id,
+                u.username, u.display_name, u.avatar_id,
+                lm.id AS last_id, lm.sender_id AS last_from, lm.body AS last_body,
+                lm.kind AS last_kind, lm.created_at AS last_at, lm.deleted_at AS last_deleted
+         FROM chat_hides h
+         JOIN users u ON u.id = h.peer_id
+         LEFT JOIN LATERAL (
+           SELECT * FROM messages m
+           WHERE m.group_id IS NULL
+             AND ((m.sender_id = $1 AND m.recipient_id = h.peer_id)
+               OR (m.sender_id = h.peer_id AND m.recipient_id = $1))
+           ORDER BY m.id DESC LIMIT 1
+         ) lm ON true
+         WHERE h.user_id = $1
+           AND (lm.id IS NULL OR lm.id <= h.up_to_id)
+           AND NOT EXISTS (
+             SELECT 1 FROM blocks b
+             WHERE (b.blocker_id = $1 AND b.blocked_id = h.peer_id)
+                OR (b.blocker_id = h.peer_id AND b.blocked_id = $1)
+           )
+         ORDER BY h.up_to_id DESC`,
+        [userId]
+      );
+      return res.rows.map((row) => ({
+        peer: {
+          id: row.peer_id,
+          username: row.username,
+          displayName: row.display_name || row.username,
+          bio: '',
+          avatar: row.avatar_id || null,
+        },
+        upToId: Number(row.up_to_id),
+        last: row.last_id
+          ? {
+              id: Number(row.last_id),
+              from: row.last_from,
+              kind: row.last_deleted ? 'deleted' : row.last_kind,
+              body: row.last_body || '',
+              at: row.last_at instanceof Date ? row.last_at.toISOString() : row.last_at,
+            }
+          : null,
+      }));
+    },
+
     async getBlocks(userId) {
       const res = await q('SELECT blocker_id, blocked_id FROM blocks');
       return res.rows.map((row) => ({ blockerId: row.blocker_id, blockedId: row.blocked_id }));
@@ -1394,8 +1908,46 @@ function createPostgresStore(connectionString) {
     /* ------------------------ حذف رسالة ------------------------ */
 
     async getMessage(id) {
-      const res = await q('SELECT * FROM messages WHERE id = $1', [id]);
-      return res.rows[0] ? toMsg(res.rows[0]) : null;
+      const res = await q(
+        `SELECT m.*, r.sender_id AS reply_from, r.kind AS reply_kind, r.body AS reply_body,
+                (r.deleted_at IS NOT NULL) AS reply_deleted
+         FROM messages m LEFT JOIN messages r ON r.id = m.reply_to_id
+         WHERE m.id = $1`,
+        [id]
+      );
+      if (!res.rows[0]) return null;
+      const list = await attachReactions([toMsg(res.rows[0])]);
+      return list[0];
+    },
+
+    async setReaction(messageId, userId, emoji) {
+      const id = Number(messageId);
+      const existing = await q('SELECT emoji FROM reactions WHERE message_id = $1 AND user_id = $2', [id, userId]);
+      if (existing.rows[0]) {
+        if (existing.rows[0].emoji === emoji) {
+          await q('DELETE FROM reactions WHERE message_id = $1 AND user_id = $2', [id, userId]);
+        } else {
+          await q('UPDATE reactions SET emoji = $3, created_at = now() WHERE message_id = $1 AND user_id = $2', [id, userId, emoji]);
+        }
+      } else {
+        await q('INSERT INTO reactions (message_id, user_id, emoji) VALUES ($1, $2, $3)', [id, userId, emoji]);
+      }
+      const res = await q(
+        'SELECT user_id, emoji FROM reactions WHERE message_id = $1 ORDER BY created_at ASC',
+        [id]
+      );
+      return res.rows.map((row) => ({ user: row.user_id, emoji: row.emoji }));
+    },
+
+    async editMessage(id, userId, body) {
+      const res = await q(
+        `UPDATE messages SET body = $3, edited_at = now()
+         WHERE id = $1 AND sender_id = $2 AND deleted_at IS NULL AND kind = 'text'
+         RETURNING id`,
+        [id, userId, String(body || '')]
+      );
+      if (!res.rows[0]) return null;
+      return this.getMessage(id);
     },
 
     async deleteMessage(id, userId) {
@@ -1407,7 +1959,9 @@ function createPostgresStore(connectionString) {
          WHERE id = $1 AND sender_id = $2 RETURNING *`,
         [id, userId]
       );
-      return res.rows[0] ? toMsg(res.rows[0]) : null;
+      if (!res.rows[0]) return null;
+      await q('DELETE FROM reactions WHERE message_id = $1', [id]);
+      return toMsg(res.rows[0]);
     },
 
     /* ------------------------------ الميديا ------------------------------ */
@@ -1461,6 +2015,128 @@ function createPostgresStore(connectionString) {
 }
 
 const store = DATABASE_URL ? createPostgresStore(DATABASE_URL) : createFileStore();
+
+/* ------------------------------------------------------------------ */
+/* الإشعارات (Web Push)                                                */
+/* ------------------------------------------------------------------ */
+
+// المفاتيح: من متغيرات البيئة لو موجودة، وإلا بتتولد مرة واحدة وتتحفظ في القاعدة
+let vapidPublic = String(process.env.VAPID_PUBLIC_KEY || '').trim();
+let vapidPrivate = String(process.env.VAPID_PRIVATE_KEY || '').trim();
+let vapidSource = vapidPublic && vapidPrivate ? 'env' : '';
+const VAPID_SUBJECT = String(process.env.VAPID_SUBJECT || 'mailto:chatk@example.com').trim();
+
+let webpush = null;
+let webpushError = '';
+
+function loadWebpush() {
+  if (webpush || webpushError) return webpush;
+  try {
+    webpush = require('web-push');
+    if (vapidPublic && vapidPrivate) {
+      webpush.setVapidDetails(VAPID_SUBJECT, vapidPublic, vapidPrivate);
+    }
+  } catch {
+    webpushError = 'مكتبة الإشعارات (web-push) مش متسطبة على السيرفر — شغّل npm install';
+  }
+  return webpush;
+}
+
+// توليد المفاتيح مرة واحدة بس وتخزينها في القاعدة، عشان تفضل هي هي بعد أي إعادة تشغيل
+async function ensureVapidKeys() {
+  if (vapidPublic && vapidPrivate) {
+    vapidSource = 'env';
+    return;
+  }
+  const lib = loadWebpush();
+  if (!lib) return;
+  try {
+    let pub = await store.getSetting('vapid_public_key');
+    let priv = await store.getSetting('vapid_private_key');
+    if (!pub || !priv) {
+      const keys = lib.generateVAPIDKeys();
+      pub = await store.setSettingIfAbsent('vapid_public_key', keys.publicKey);
+      priv = await store.setSettingIfAbsent('vapid_private_key', keys.privateKey);
+    }
+    if (pub && priv) {
+      vapidPublic = pub;
+      vapidPrivate = priv;
+      vapidSource = 'generated';
+      lib.setVapidDetails(VAPID_SUBJECT, vapidPublic, vapidPrivate);
+    }
+  } catch (err) {
+    console.error('[push] مش قادر يجهّز مفاتيح الإشعارات:', err.message);
+  }
+}
+
+function pushStatus() {
+  if (!loadWebpush()) return { enabled: false, reason: webpushError };
+  if (!vapidPublic || !vapidPrivate) {
+    return {
+      enabled: false,
+      reason:
+        'الإشعارات مش متفعّلة: السيرفر مش قادر يجهّز مفاتيح VAPID. شغّل npm install وأعد النشر، أو ضيف VAPID_PUBLIC_KEY و VAPID_PRIVATE_KEY في متغيرات البيئة.',
+    };
+  }
+  return { enabled: true, publicKey: vapidPublic, source: vapidSource || 'generated' };
+}
+
+async function sendPushTo(userId, payload) {
+  if (!pushStatus().enabled) return { sent: 0, failed: 0 };
+  let subs = [];
+  try {
+    subs = await store.listPushSubs(userId);
+  } catch {
+    return { sent: 0, failed: 0 };
+  }
+  let sent = 0;
+  let failed = 0;
+  for (const sub of subs) {
+    try {
+      await webpush.sendNotification(
+        { endpoint: sub.endpoint, keys: { p256dh: sub.p256dh, auth: sub.auth } },
+        JSON.stringify(payload),
+        { TTL: 900 }
+      );
+      sent += 1;
+    } catch (err) {
+      failed += 1;
+      const code = err && (err.statusCode || err.status);
+      if (code === 404 || code === 410) {
+        try {
+          await store.deletePushSub(sub.endpoint);
+        } catch {
+          /* اشتراك ميت */
+        }
+      }
+    }
+  }
+  return { sent, failed };
+}
+
+function pushPreview(kind, body) {
+  if (kind === 'image') return '📷 صورة';
+  if (kind === 'voice') return '🎤 رسالة صوتية';
+  const text = String(body || '').replace(/\s+/g, ' ').trim();
+  return text.length > 120 ? text.slice(0, 117) + '…' : text || 'رسالة جديدة';
+}
+
+async function notifyNewMessage({ message, senderName, recipients, groupName }) {
+  if (!pushStatus().enabled) return;
+  const body = pushPreview(message.kind, message.body);
+  for (const userId of recipients) {
+    if (!userId || userId === message.from) continue;
+    await sendPushTo(userId, {
+      title: groupName ? groupName + ' · ' + senderName : senderName,
+      body,
+      convKey: message.groupId ? 'g:' + message.groupId : 'dm:' + message.from,
+      chatId: message.groupId || message.from,
+      chatType: message.groupId ? 'group' : 'dm',
+      at: message.at,
+      tag: message.groupId ? 'g:' + message.groupId : 'dm:' + message.from,
+    });
+  }
+}
 
 /* ------------------------------------------------------------------ */
 /* أدوات HTTP                                                          */
@@ -1819,6 +2495,7 @@ async function handleAPI(req, res, url) {
       token,
       chats: [],
       unread: 0,
+      hidden: 0,
       durable: store.durable,
       appName: APP_NAME,
       version: APP_VERSION,
@@ -1847,11 +2524,13 @@ async function handleAPI(req, res, url) {
     const user = { id: found.id, username: found.username, displayName: found.displayName, bio: found.bio || '', avatar: found.avatar || null };
     const chats = await store.listChats(user.id);
     const unread = await store.countUnread(user.id);
+    const hidden = await store.listHiddenChats(user.id);
     return sendJSON(res, 200, {
       user,
       token,
       chats,
       unread,
+      hidden: hidden.length,
       durable: store.durable,
       appName: APP_NAME,
       version: APP_VERSION,
@@ -1872,10 +2551,12 @@ async function handleAPI(req, res, url) {
   if (route === '/api/me' && method === 'GET') {
     const chats = await store.listChats(me.id);
     const unread = await store.countUnread(me.id);
+    const hidden = await store.listHiddenChats(me.id);
     return sendJSON(res, 200, {
       user: me,
       chats,
       unread,
+      hidden: hidden.length,
       durable: store.durable,
       appName: APP_NAME,
       version: APP_VERSION,
@@ -1888,7 +2569,22 @@ async function handleAPI(req, res, url) {
     for (const chat of chats) {
       if (chat.type === 'dm' && chat.peer) chat.online = isOnline(chat.peer.id);
     }
-    return sendJSON(res, 200, { chats, unread: await store.countUnread(me.id) });
+    const hidden = await store.listHiddenChats(me.id);
+    return sendJSON(res, 200, { chats, unread: await store.countUnread(me.id), hidden: hidden.length });
+  }
+
+  // المحادثات المخفية (اللي اتشالت من القايمة)
+  if (route === '/api/chats/hidden' && method === 'GET') {
+    const hidden = await store.listHiddenChats(me.id);
+    return sendJSON(res, 200, { hidden });
+  }
+
+  if (route === '/api/chats/unhide' && method === 'POST') {
+    const body = await readBody(req);
+    const peerId = String(body.peer || '');
+    if (!peerId) return sendJSON(res, 400, { error: 'bad_target', message: 'مفيش محادثة محددة' });
+    await store.unhideChat(me.id, peerId);
+    return sendJSON(res, 200, { ok: true, hidden: (await store.listHiddenChats(me.id)).length });
   }
 
   if (route === '/api/search' && method === 'GET') {
@@ -1896,6 +2592,41 @@ async function handleAPI(req, res, url) {
     if (usernameKey(query).length < 1) return sendJSON(res, 200, { users: [] });
     const users = await store.searchUsers(query, me.id, 12);
     return sendJSON(res, 200, { users });
+  }
+
+  // بحث في نص الرسايل (مش في الناس)
+  if (route === '/api/search/messages' && method === 'GET') {
+    const query = String(url.searchParams.get('q') || '').trim();
+    if (query.length < 2) return sendJSON(res, 200, { results: [] });
+    if (tooManyAttempts('msearch:' + me.id, 40, 60 * 1000)) {
+      return sendJSON(res, 429, { error: 'rate_limited', message: 'بحث كتير أوي — استنى شوية' });
+    }
+    const results = await store.searchMessages(me.id, query, 40);
+    return sendJSON(res, 200, { results });
+  }
+
+  // كتم / أرشفة محادثة
+  if (route === '/api/chats/prefs' && method === 'POST') {
+    const body = await readBody(req);
+    const key = String(body.key || '');
+    if (!key.startsWith('dm:') && !key.startsWith('g:')) {
+      return sendJSON(res, 400, { error: 'bad_key', message: 'محادثة غير معروفة' });
+    }
+    if (key.startsWith('g:')) {
+      if (!(await store.isGroupMember(key.slice(2), me.id))) {
+        return sendJSON(res, 403, { error: 'not_member', message: 'إنت مش عضو في الجروب ده' });
+      }
+    } else {
+      const peer = await store.findUserById(key.slice(3));
+      if (!peer) return sendJSON(res, 404, { error: 'no_such_user', message: 'المستخدم غير موجود' });
+    }
+    const pref = await store.setChatPref({
+      userId: me.id,
+      key,
+      muted: typeof body.muted === 'boolean' ? body.muted : undefined,
+      archived: typeof body.archived === 'boolean' ? body.archived : undefined,
+    });
+    return sendJSON(res, 200, { pref, unread: await store.countUnread(me.id) });
   }
 
   /* ---------- البروفايل ---------- */
@@ -1976,6 +2707,52 @@ async function handleAPI(req, res, url) {
       return sendJSON(res, 200, { ok: true });
     }
 
+    if (action === 'photo') {
+      if (group.ownerId !== me.id) {
+        return sendJSON(res, 403, { error: 'not_owner', message: 'صاحب الجروب بس اللي يغيّر الصورة' });
+      }
+      const mime = cleanMime(req.headers['content-type']);
+      if (!mime || !isImageMime(mime)) {
+        return sendJSON(res, 415, { error: 'bad_type', message: 'الصورة لازم تكون JPG أو PNG أو WebP' });
+      }
+      let buffer;
+      try {
+        buffer = await readRawBody(req, MAX_IMAGE_BYTES);
+      } catch {
+        return sendJSON(res, 413, { error: 'too_large', message: 'الصورة كبيرة أوي' });
+      }
+      if (!buffer.length) return sendJSON(res, 400, { error: 'empty', message: 'الملف فاضي' });
+      const saved = await store.saveMedia({
+        ownerId: me.id,
+        scopeKey: groupKey(groupId),
+        mime,
+        size: buffer.length,
+        buffer,
+      });
+      const updated = await store.setGroupPhoto(groupId, saved.id);
+      await pushToGroupMembers(groupId, { type: 'group-updated', groupId }, null);
+      return sendJSON(res, 200, { group: updated, mediaId: saved.id });
+    }
+
+    if (action === 'remove') {
+      if (group.ownerId !== me.id) {
+        return sendJSON(res, 403, { error: 'not_owner', message: 'صاحب الجروب بس اللي يشيل الأعضاء' });
+      }
+      const body = await readBody(req);
+      const userId = String(body.userId || '');
+      if (!userId) return sendJSON(res, 400, { error: 'bad_target', message: 'مفيش عضو محدد' });
+      if (userId === group.ownerId) {
+        return sendJSON(res, 400, { error: 'owner', message: 'مش ممكن تشيل صاحب الجروب' });
+      }
+      if (!(await store.isGroupMember(groupId, userId))) {
+        return sendJSON(res, 404, { error: 'not_member', message: 'العضو ده مش في الجروب' });
+      }
+      const updated = await store.removeGroupMember(groupId, userId);
+      pushTo(userId, { type: 'chat-removed', groupId });
+      await pushToGroupMembers(groupId, { type: 'group-updated', groupId }, null);
+      return sendJSON(res, 200, { group: updated });
+    }
+
     return sendJSON(res, 404, { error: 'not_found', message: 'المسار غير موجود' });
   }
 
@@ -2020,6 +2797,7 @@ async function handleAPI(req, res, url) {
     const to = String(body.to || '');
     const groupId = String(body.group || '');
     const mediaId = body.mediaId ? String(body.mediaId) : null;
+    const replyToRaw = Number(body.replyTo || 0) || 0;
 
     if (kind === 'text' && !text) return sendJSON(res, 400, { error: 'empty', message: 'الرسالة فاضية' });
     if (text.length > MAX_BODY) return sendJSON(res, 400, { error: 'too_long', message: 'الرسالة طويلة أوي' });
@@ -2058,6 +2836,22 @@ async function handleAPI(req, res, url) {
       }
     }
 
+    let replyToId = null;
+    if (replyToRaw) {
+      const quoted = await store.getMessage(replyToRaw);
+      if (!quoted || quoted.deleted) {
+        return sendJSON(res, 400, { error: 'bad_reply', message: 'الرسالة اللي بترد عليها مش موجودة' });
+      }
+      const sameConversation = groupId
+        ? quoted.groupId === groupId
+        : !quoted.groupId &&
+          ((quoted.from === me.id && quoted.to === to) || (quoted.from === to && quoted.to === me.id));
+      if (!sameConversation) {
+        return sendJSON(res, 400, { error: 'bad_reply', message: 'الرسالة دي مش من المحادثة دي' });
+      }
+      replyToId = quoted.id;
+    }
+
     const message = await store.createMessage({
       senderId: me.id,
       recipientId: groupId ? null : to,
@@ -2065,15 +2859,24 @@ async function handleAPI(req, res, url) {
       kind,
       body: text,
       mediaId,
+      replyToId,
     });
 
     const payload = { type: 'message', message };
     await attachMediaMeta([message]);
+    const senderName = me.displayName || me.username;
     if (groupId) {
       await pushToGroupMembers(groupId, payload, null);
+      notifyNewMessage({
+        message,
+        senderName,
+        recipients: (group.members || []).map((member) => member.id),
+        groupName: group.name,
+      }).catch(() => {});
     } else {
       pushTo(to, payload);
       pushTo(me.id, payload);
+      notifyNewMessage({ message, senderName, recipients: [to] }).catch(() => {});
     }
     return sendJSON(res, 201, { message });
   }
@@ -2121,7 +2924,7 @@ async function handleAPI(req, res, url) {
 
   if (route === '/api/upload' && method === 'POST') {
     const kind = url.searchParams.get('kind') || '';
-    const peerId = url.searchParams.get('peer') || '';
+    const peerId = url.searchParams.get('peer') || url.searchParams.get('to') || '';
     const groupId = url.searchParams.get('group') || '';
     const mime = cleanMime(req.headers['content-type']);
     const limit = kind === 'voice' ? MAX_VOICE_BYTES : MAX_IMAGE_BYTES;
@@ -2249,6 +3052,67 @@ async function handleAPI(req, res, url) {
     return sendJSON(res, 200, { ok: true });
   }
 
+  /* ---------- تعديل رسالة ---------- */
+
+  if (route.startsWith('/api/messages/') && method === 'PATCH') {
+    const messageId = Number(route.slice('/api/messages/'.length));
+    if (!messageId) return sendJSON(res, 400, { error: 'bad_id', message: 'رسالة غير معروفة' });
+    const body = await readBody(req);
+    const text = String(body.body || '').trim();
+    if (!text) return sendJSON(res, 400, { error: 'empty', message: 'الرسالة فاضية' });
+    if (text.length > MAX_EDIT_BODY) return sendJSON(res, 400, { error: 'too_long', message: 'الرسالة طويلة أوي' });
+    const existing = await store.getMessage(messageId);
+    if (!existing) return sendJSON(res, 404, { error: 'no_message', message: 'الرسالة مش موجودة' });
+    if (existing.from !== me.id) {
+      return sendJSON(res, 403, { error: 'not_owner', message: 'مش ممكن تعدّل رسالة حد تاني' });
+    }
+    if (existing.deleted) return sendJSON(res, 400, { error: 'deleted', message: 'الرسالة اتحذفت' });
+    if (existing.kind !== 'text') {
+      return sendJSON(res, 400, { error: 'not_text', message: 'الملفات مش بتتعدّل' });
+    }
+    const updated = await store.editMessage(messageId, me.id, text);
+    if (!updated || updated.error) {
+      return sendJSON(res, 400, { error: 'edit_failed', message: 'مش قادر يعدّل الرسالة' });
+    }
+    const payload = { type: 'message-edited', message: updated };
+    if (updated.groupId) await pushToGroupMembers(updated.groupId, payload, null);
+    else {
+      pushTo(updated.to, payload);
+      pushTo(updated.from, payload);
+    }
+    return sendJSON(res, 200, { message: updated });
+  }
+
+  /* ---------- تفاعل على رسالة ---------- */
+
+  if (route.startsWith('/api/messages/') && route.endsWith('/react') && method === 'POST') {
+    const messageId = Number(route.slice('/api/messages/'.length, -'/react'.length));
+    if (!messageId) return sendJSON(res, 400, { error: 'bad_id', message: 'رسالة غير معروفة' });
+    const body = await readBody(req);
+    const emoji = String(body.emoji || '');
+    if (!REACTIONS.includes(emoji)) {
+      return sendJSON(res, 400, { error: 'bad_emoji', message: 'التفاعل ده مش مدعوم' });
+    }
+    const existing = await store.getMessage(messageId);
+    if (!existing) return sendJSON(res, 404, { error: 'no_message', message: 'الرسالة مش موجودة' });
+    if (existing.deleted) return sendJSON(res, 400, { error: 'deleted', message: 'الرسالة اتحذفت' });
+    if (existing.groupId) {
+      if (!(await store.isGroupMember(existing.groupId, me.id))) {
+        return sendJSON(res, 403, { error: 'not_member', message: 'إنت مش عضو في الجروب ده' });
+      }
+    } else if (existing.from !== me.id && existing.to !== me.id) {
+      return sendJSON(res, 403, { error: 'not_member', message: 'الرسالة دي مش في محادثتك' });
+    }
+    const reactions = await store.setReaction(messageId, me.id, emoji);
+    const payload = { type: 'reaction', messageId, reactions };
+    if (existing.groupId) await pushToGroupMembers(existing.groupId, payload, null);
+    else {
+      pushTo(existing.to, payload);
+      pushTo(existing.from, payload);
+    }
+    return sendJSON(res, 200, { messageId, reactions });
+  }
+
   /* ---------- حذف رسالة للجميع ---------- */
 
   if (route.startsWith('/api/messages/') && method === 'DELETE') {
@@ -2270,6 +3134,49 @@ async function handleAPI(req, res, url) {
       pushTo(updated.from, payload);
     }
     return sendJSON(res, 200, { message: updated });
+  }
+
+  /* ---------- الإشعارات ---------- */
+
+  if (route === '/api/push/key' && method === 'GET') {
+    return sendJSON(res, 200, pushStatus());
+  }
+
+  if (route === '/api/push/subscribe' && method === 'POST') {
+    const body = await readBody(req);
+    const sub = body.subscription || body;
+    const endpoint = String(sub.endpoint || '');
+    const keys = sub.keys || {};
+    if (!/^https:\/\//.test(endpoint) || !keys.p256dh || !keys.auth) {
+      return sendJSON(res, 400, { error: 'bad_subscription', message: 'الاشتراك في الإشعارات مش مظبوط' });
+    }
+    const saved = await store.savePushSub({
+      userId: me.id,
+      endpoint,
+      p256dh: String(keys.p256dh),
+      auth: String(keys.auth),
+      ua: String(req.headers['user-agent'] || '').slice(0, 200),
+    });
+    return sendJSON(res, 201, { ok: true, id: saved.id });
+  }
+
+  if (route === '/api/push/unsubscribe' && method === 'POST') {
+    const body = await readBody(req);
+    const endpoint = String(body.endpoint || '');
+    if (endpoint) await store.deletePushSub(endpoint);
+    return sendJSON(res, 200, { ok: true });
+  }
+
+  if (route === '/api/push/test' && method === 'POST') {
+    const result = await sendPushTo(me.id, {
+      title: 'شاتك',
+      body: 'الإشعارات شغالة ✅',
+      convKey: '',
+      chatType: 'dm',
+      chatId: '',
+      tag: 'chatk-test',
+    });
+    return sendJSON(res, 200, { ok: true, enabled: pushStatus().enabled, ...result });
   }
 
   if (route === '/api/stream' && method === 'GET') {
@@ -2340,7 +3247,7 @@ function manifest() {
 
 function serviceWorker() {
   return `/* شاتك — service worker (${APP_VERSION}) */
-const CACHE = 'chatk-v3';
+const CACHE = 'chatk-v8';
 const SHELL = ['/manifest.webmanifest', '/icon-192.png', '/icon-512.png'];
 
 self.addEventListener('install', (event) => {
@@ -2380,6 +3287,53 @@ self.addEventListener('fetch', (event) => {
         .catch(() => hit || Response.error());
       return hit || network;
     })
+  );
+});
+
+/* ---------------- الإشعارات ---------------- */
+
+self.addEventListener('push', (event) => {
+  let data = {};
+  try {
+    data = event.data ? event.data.json() : {};
+  } catch {
+    data = {};
+  }
+  const title = data.title || 'شاتك';
+  const options = {
+    body: data.body || 'رسالة جديدة',
+    icon: '/icon-192.png',
+    badge: '/icon-192.png',
+    tag: data.tag || 'chatk',
+    dir: 'rtl',
+    lang: 'ar',
+    data,
+  };
+  event.waitUntil(
+    (async () => {
+      const list = await self.clients.matchAll({ type: 'window', includeUncontrolled: true });
+      const focused = list.find((c) => c.focused && c.visibilityState === 'visible');
+      if (focused) return; // التطبيق مفتوح قصاده — مش محتاج إشعار
+      await self.registration.showNotification(title, options);
+    })()
+  );
+});
+
+self.addEventListener('notificationclick', (event) => {
+  event.notification.close();
+  const data = event.notification.data || {};
+  event.waitUntil(
+    (async () => {
+      const list = await self.clients.matchAll({ type: 'window', includeUncontrolled: true });
+      for (const client of list) {
+        client.postMessage({ type: 'open-chat', chatType: data.chatType, chatId: data.chatId });
+        if ('focus' in client) return client.focus();
+      }
+      if (self.clients.openWindow) {
+        const target = data.convKey ? '/?chat=' + encodeURIComponent(data.convKey) : '/';
+        return self.clients.openWindow(target);
+      }
+    })()
   );
 });
 `;
@@ -2462,6 +3416,7 @@ async function main() {
     appState.dbError = err.message || String(err);
     console.error('\n[خطأ] قاعدة البيانات مش شغالة:', appState.dbError, '\n');
   }
+  await ensureVapidKeys();
   server.listen(PORT, () => {
     console.log(`\n  ${APP_NAME} شغّال على المنفذ ${PORT}`);
     console.log(`  التخزين: ${store.kind}${store.durable ? ' (محفوظ دائمًا)' : ' (مؤقت — يُفقد عند إعادة التشغيل)'}\n`);

@@ -13,7 +13,7 @@
 <link rel="manifest" href="/manifest.webmanifest">
 <link rel="icon" href="/favicon.ico">
 <link rel="apple-touch-icon" href="/apple-touch-icon.png">
-<link rel="stylesheet" href="/styles.css?v=2.1">
+<link rel="stylesheet" href="/styles.css?v=2.6">
 </head>
 <body>
 
@@ -63,7 +63,7 @@
     </form>
 
     <p class="fineprint">مفيش إيميل ولا رقم موبايل ولا كود تحقق. اسم وكلمة مرور وخلاص — بس احفظهم كويس، لأن مفيش استرجاع بكلمة المرور.</p>
-    <p class="version" id="auth-version">v2.1</p>
+    <p class="version" id="auth-version">v2.6</p>
   </div>
 </section>
 
@@ -73,7 +73,7 @@
     <div class="topbar-title">
       <img src="/icon-192.png" alt="" width="28" height="28" class="brand-icon">
       <h1>شاتك</h1>
-      <span class="version" id="app-version">v2.1</span>
+      <span class="version" id="app-version">v2.6</span>
     </div>
     <div class="topbar-actions">
       <button class="icon-btn" id="btn-install" title="ثبّت التطبيق على الشاشة" aria-label="ثبّت التطبيق" hidden>
@@ -97,6 +97,23 @@
   </header>
 
   <div class="me-strip">إنت داخل باسم <b id="me-username">—</b></div>
+
+  <div id="push-banner" class="push-banner" hidden>
+    <span id="push-banner-text">الإشعارات مش مفعّلة</span>
+    <button type="button" class="btn btn-small btn-primary" id="push-enable">فعّل</button>
+  </div>
+
+  <div class="list-search">
+    <svg class="list-search-icon" viewBox="0 0 24 24" aria-hidden="true"><circle cx="11" cy="11" r="6.5"/><path d="M16 16l4.5 4.5"/></svg>
+    <input id="msg-search" type="search" placeholder="ابحث في الرسايل" autocomplete="off" spellcheck="false">
+    <button type="button" class="icon-btn list-search-clear" id="msg-search-clear" aria-label="إلغاء البحث" hidden>
+      <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M6 6l12 12M18 6L6 18"/></svg>
+    </button>
+  </div>
+  <div id="msg-search-panel" class="search-panel" hidden>
+    <p id="msg-search-hint" class="hint">اكتب كلمتين على الأقل</p>
+    <ul id="msg-search-results" class="search-results"></ul>
+  </div>
   <div id="warn-banner" class="warn" hidden>
     <b>تنبيه:</b> الرسايل هنا مش محفوظة بشكل دائم على السيرفر المجاني. راجع خطوة قاعدة البيانات في ملف README.
   </div>
@@ -132,6 +149,26 @@
 
   <div id="messages" class="messages" aria-live="polite"></div>
   <div id="typing" class="typing" hidden>بيكتب…</div>
+
+  <div id="reply-bar" class="reply-bar" hidden>
+    <div class="reply-bar-body">
+      <div class="reply-bar-name" id="reply-bar-name">رد على</div>
+      <div class="reply-bar-text" id="reply-bar-text"></div>
+    </div>
+    <button type="button" class="icon-btn" id="reply-cancel" aria-label="إلغاء الرد">
+      <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M6 6l12 12M18 6L6 18"/></svg>
+    </button>
+  </div>
+
+  <div id="edit-bar" class="reply-bar" hidden>
+    <div class="reply-bar-body">
+      <div class="reply-bar-name">تعديل الرسالة</div>
+      <div class="reply-bar-text" id="edit-bar-text">التعديل هيبان للطرف التاني</div>
+    </div>
+    <button type="button" class="icon-btn" id="edit-cancel" aria-label="إلغاء التعديل">
+      <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M6 6l12 12M18 6L6 18"/></svg>
+    </button>
+  </div>
 
   <form id="composer" class="composer">
     <button type="button" id="btn-attach" class="composer-btn" aria-label="إرسال صورة" title="إرسال صورة">
@@ -210,6 +247,10 @@
         <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M6 6l12 12M18 6L6 18"/></svg>
       </button>
     </header>
+    <div class="gi-head">
+      <div class="avatar avatar-xl" id="gi-avatar" aria-hidden="true"></div>
+      <button type="button" class="btn btn-ghost btn-small" id="gi-photo-btn" hidden>تغيير صورة الجروب</button>
+    </div>
     <p id="gi-count" class="hint"></p>
     <ul id="gi-members" class="member-list"></ul>
     <input id="gi-search" class="search-input" type="search" dir="ltr" placeholder="ضيف حد باسم المستخدم" autocomplete="off" autocapitalize="none" spellcheck="false">
@@ -244,6 +285,16 @@
     </div>
 
     <button class="btn btn-ghost" id="profile-edit-btn" hidden>تعديل البروفايل</button>
+
+    <div class="switch-row" id="lock-row" hidden>
+      <span>قفل التطبيق برقم سري</span>
+      <button type="button" class="btn btn-ghost btn-small" id="lock-setup">تحديد</button>
+    </div>
+
+    <label class="switch-row" id="wallpaper-row" hidden>
+      <span>خلفية المحادثة</span>
+      <input type="checkbox" id="wallpaper-toggle" class="switch">
+    </label>
 
     <div class="profile-actions">
       <button class="btn btn-primary" id="profile-chat-btn" hidden>ابعت رسالة</button>
@@ -283,6 +334,9 @@
 <!-- ورقة خيارات الرسالة -->
 <div id="sheet-msg" class="sheet" hidden>
   <div class="sheet-panel" role="dialog" aria-modal="true">
+    <div id="react-row" class="react-row"></div>
+    <button class="btn btn-ghost" id="msg-reply">رد على الرسالة</button>
+    <button class="btn btn-ghost" id="msg-edit">تعديل الرسالة</button>
     <button class="btn btn-danger" id="msg-delete">حذف الرسالة للجميع</button>
     <button class="btn btn-ghost sheet-close">إلغاء</button>
   </div>
@@ -292,9 +346,97 @@
 <div id="sheet-chat" class="sheet" hidden>
   <div class="sheet-panel" role="dialog" aria-modal="true">
     <h2 id="chat-menu-title" class="menu-title">المحادثة</h2>
+    <button class="btn btn-ghost" id="chat-mute">كتم الإشعارات</button>
+    <button class="btn btn-ghost" id="chat-archive">أرشفة المحادثة</button>
     <button class="btn btn-ghost" id="chat-hide">حذف المحادثة من القائمة</button>
     <button class="btn btn-danger" id="chat-block">حظر / حذف الاسم</button>
     <button class="btn btn-ghost sheet-close">إلغاء</button>
+  </div>
+</div>
+
+<!-- ورقة المحادثات المؤرشفة -->
+<div id="sheet-archive" class="sheet" hidden>
+  <div class="sheet-panel" role="dialog" aria-modal="true">
+    <header class="sheet-head">
+      <h2>المحادثات المؤرشفة</h2>
+      <button class="icon-btn sheet-close" aria-label="إغلاق">
+        <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M6 6l12 12M18 6L6 18"/></svg>
+      </button>
+    </header>
+    <ul id="archive-list" class="chat-list"></ul>
+    <p id="archive-empty" class="hint" hidden>مفيش محادثات مؤرشفة.</p>
+  </div>
+</div>
+
+<!-- ورقة المحادثات المخفية -->
+<div id="sheet-hidden" class="sheet" hidden>
+  <div class="sheet-panel" role="dialog" aria-modal="true">
+    <header class="sheet-head">
+      <h2>المحادثات المخفية</h2>
+      <button class="icon-btn sheet-close" aria-label="إغلاق">
+        <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M6 6l12 12M18 6L6 18"/></svg>
+      </button>
+    </header>
+    <p class="hint">المحادثات اللي شيلتها من القايمة. بترجع لوحدها أول ما توصل رسالة جديدة فيها.</p>
+    <ul id="hidden-list" class="chat-list"></ul>
+    <p id="hidden-empty" class="hint" hidden>مفيش محادثات مخفية.</p>
+  </div>
+</div>
+
+<!-- ورقة تفعيل الإشعارات -->
+<div id="sheet-push" class="sheet" hidden>
+  <div class="sheet-panel" role="dialog" aria-modal="true">
+    <header class="sheet-head">
+      <h2>الإشعارات</h2>
+      <button class="icon-btn sheet-close" aria-label="إغلاق">
+        <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M6 6l12 12M18 6L6 18"/></svg>
+      </button>
+    </header>
+    <p class="hint">فعّل الإشعارات عشان تعرف إن في رسالة جديدة وانت بره التطبيق. تقدر تقفلها في أي وقت.</p>
+    <p id="push-sheet-note" class="hint" hidden></p>
+    <button class="btn btn-primary" id="push-allow">فعّل الإشعارات</button>
+    <button class="btn btn-ghost sheet-close">مش دلوقتي</button>
+  </div>
+</div>
+
+<!-- ورقة إعداد قفل التطبيق -->
+<div id="sheet-lock" class="sheet" hidden>
+  <div class="sheet-panel" role="dialog" aria-modal="true">
+    <header class="sheet-head">
+      <h2>قفل التطبيق</h2>
+      <button class="icon-btn sheet-close" aria-label="إغلاق">
+        <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M6 6l12 12M18 6L6 18"/></svg>
+      </button>
+    </header>
+    <p class="hint">٤ أرقام، بيتسأل عليك كل مرة تفتح التطبيق أو ترجع له. مش بنحفظه زي ما هو.</p>
+    <input id="lock-pin-new" class="search-input" type="password" inputmode="numeric" maxlength="4" placeholder="الرقم السري (٤ أرقام)" dir="ltr" autocomplete="off">
+    <input id="lock-pin-confirm" class="search-input" type="password" inputmode="numeric" maxlength="4" placeholder="أكّد الرقم" dir="ltr" autocomplete="off">
+    <label class="switch-row" id="bio-row" hidden>
+      <span>فتح بالبصمة كمان</span>
+      <input type="checkbox" id="bio-toggle" class="switch">
+    </label>
+    <p class="hint">لو نسيت الرقم: في زرار "نسيت الرقم؟" على شاشة القفل، بيفتح بكلمة مرور حسابك.</p>
+    <button class="btn btn-primary" id="lock-save">حفظ</button>
+    <button class="btn btn-danger" id="lock-remove" hidden>شيل القفل</button>
+  </div>
+</div>
+
+<!-- شاشة القفل -->
+<div id="lock" class="lock" hidden>
+  <div class="lock-card">
+    <img src="/icon-192.png" alt="" width="64" height="64" class="auth-logo">
+    <h2 class="lock-title">شاتك مقفول</h2>
+    <p class="lock-sub" id="lock-sub">اكتب الرقم السري</p>
+    <input id="lock-pin" class="lock-pin" type="password" inputmode="numeric" maxlength="4" autocomplete="off" placeholder="••••" dir="ltr">
+    <p id="lock-error" class="error" role="alert"></p>
+    <button type="button" class="btn btn-primary" id="lock-submit">فتح</button>
+    <button type="button" class="btn btn-ghost" id="lock-bio" hidden>فتح بالبصمة</button>
+    <button type="button" class="btn btn-ghost btn-small" id="lock-forgot">نسيت الرقم؟</button>
+    <div id="lock-recover" hidden>
+      <p class="hint">اكتب كلمة مرور حسابك عشان تفتح وتشيل القفل.</p>
+      <input id="lock-password" class="search-input" type="password" placeholder="كلمة المرور" dir="ltr" autocomplete="current-password">
+      <button type="button" class="btn btn-primary" id="lock-recover-btn">افتح وشيل القفل</button>
+    </div>
   </div>
 </div>
 
@@ -307,15 +449,16 @@
 </div>
 
 <input type="file" id="avatar-input" accept="image/*" hidden>
+<input type="file" id="group-photo-input" accept="image/*" hidden>
 
 <!-- شاشة التحميل -->
 <div id="splash" class="splash" hidden>
   <img src="/icon-192.png" alt="" width="72" height="72" class="auth-logo">
   <p id="splash-text" class="splash-text">بنجهّز التطبيق…</p>
   <button type="button" class="btn btn-primary btn-small" id="splash-retry" hidden>جرّب تاني</button>
-  <p class="version" id="splash-version">v2.1</p>
+  <p class="version" id="splash-version">v2.6</p>
 </div>
 
-<script src="/app.js?v=2.1" defer></script>
+<script src="/app.js?v=2.6" defer></script>
 </body>
 </html>

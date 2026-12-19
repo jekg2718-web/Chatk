@@ -20,10 +20,18 @@ const state = {
   lastTypingSent: 0,
   installEvent: null,
   signupCodeRequired: false,
+  wallpaper: true,
   selectedMembers: [],
   profileUser: null,
   recording: null,
   currentAudio: null,
+  replyTo: null,
+  editing: null,
+  menuChat: null,
+  push: { enabled: false },
+  locked: false,
+  hiddenAt: 0,
+  hiddenCount: 0,
 };
 
 /* ------------------------------- أدوات ------------------------------- */
@@ -172,8 +180,17 @@ function avatarEl(user, extra = '') {
 function groupAvatarEl(group, extra = '') {
   const el = document.createElement('div');
   el.className = 'avatar avatar-group ' + extra;
-  el.textContent = initial(group.name);
-  el.style.background = groupColor(group.name);
+  if (group && group.photo) {
+    const img = document.createElement('img');
+    img.src = mediaUrl(group.photo);
+    img.alt = '';
+    img.loading = 'lazy';
+    el.append(img);
+    el.classList.add('has-img');
+    return el;
+  }
+  el.textContent = initial(group && group.name ? group.name : '?');
+  el.style.background = groupColor(group && group.name ? group.name : '?');
   return el;
 }
 
@@ -220,6 +237,34 @@ function initTheme() {
     });
   });
 }
+
+/* ------------------------------- خلفية المحادثة ------------------------------- */
+
+const WALLPAPER_KEY = 'chatk-wallpaper';
+
+function wallpaperOn() {
+  try {
+    return localStorage.getItem(WALLPAPER_KEY) !== 'off';
+  } catch {
+    return true;
+  }
+}
+
+function applyWallpaper(on) {
+  state.wallpaper = !!on;
+  document.documentElement.dataset.wallpaper = on ? 'on' : 'off';
+  const toggle = document.getElementById('wallpaper-toggle');
+  if (toggle) toggle.checked = !!on;
+  try {
+    localStorage.setItem(WALLPAPER_KEY, on ? 'on' : 'off');
+  } catch {
+    /* التخزين المحلي مقفول */
+  }
+}
+
+$('#wallpaper-toggle').addEventListener('change', (event) => {
+  applyWallpaper(event.target.checked);
+});
 
 /* ------------------------------- نسخة التطبيق ------------------------------- */
 
@@ -335,6 +380,7 @@ function enterApp(data) {
   if (data.version) setVersions(data.version);
   state.me = data.user;
   state.chats = data.chats || [];
+  state.hiddenCount = data.hidden || 0;
   state.durable = data.durable !== false;
   state.messages = [];
   state.active = null;
@@ -345,10 +391,13 @@ function enterApp(data) {
 
   showScreen('list');
   renderChats();
+  refreshChats();
   loadRequests();
   connectStream();
   startHeartbeat();
   registerServiceWorker();
+  initPush();
+  if (lockConfig()) showLock();
 }
 
 $('#btn-me').addEventListener('click', () => openProfile(state.me.id));
@@ -427,9 +476,12 @@ function previewText(chat) {
 function renderChats() {
   const list = $('#chat-list');
   list.innerHTML = '';
-  const chats = state.chats;
-  $('#list-empty').hidden = chats.length > 0;
-  list.hidden = chats.length === 0;
+  const archived = state.chats.filter((c) => c.archived);
+  const chats = state.chats.filter((c) => !c.archived);
+  state.archivedCount = archived.length;
+  const anyRow = chats.length > 0 || archived.length > 0 || state.hiddenCount > 0;
+  $('#list-empty').hidden = anyRow;
+  list.hidden = !anyRow;
 
   for (const chat of chats) {
     const li = document.createElement('li');
@@ -451,7 +503,15 @@ function renderChats() {
     name.textContent = chat.type === 'group' ? chat.group.name : chat.peer.displayName || chat.peer.username;
     const time = document.createElement('div');
     time.className = 'chat-time';
-    time.textContent = chat.last ? fmtListTime(chat.last.at) : '';
+    if (chat.muted) {
+      const muted = document.createElement('span');
+      muted.className = 'chat-muted';
+      muted.textContent = '🔕';
+      time.append(muted);
+    }
+    const timeText = document.createElement('span');
+    timeText.textContent = chat.last ? fmtListTime(chat.last.at) : '';
+    time.append(timeText);
     row.append(name, time);
 
     const preview = document.createElement('div');
@@ -463,7 +523,7 @@ function renderChats() {
 
     if (chat.unread > 0) {
       const badge = document.createElement('div');
-      badge.className = 'badge';
+      badge.className = 'badge' + (chat.muted ? ' badge-muted' : '');
       badge.textContent = chat.unread > 99 ? '99+' : String(chat.unread);
       li.append(badge);
     }
@@ -473,9 +533,49 @@ function renderChats() {
       if (chat.type === 'group') openChat({ type: 'group', id: chat.id, group: chat.group });
       else openChat({ type: 'dm', id: chat.peer.id, peer: chat.peer });
     });
-    if (chat.type === 'dm' && chat.peer) {
-      attachLongPress(li, () => openChatMenu(chat.peer));
-    }
+    attachLongPress(li, () => openChatMenu(chat));
+    list.append(li);
+  }
+
+  if (archived.length) {
+    const li = document.createElement('li');
+    li.className = 'chat-item archive-row';
+    const icon = document.createElement('div');
+    icon.className = 'archive-icon';
+    icon.innerHTML =
+      '<svg viewBox="0 0 24 24" aria-hidden="true"><rect x="3" y="4" width="18" height="4" rx="1"/><path d="M5 8v11a1 1 0 0 0 1 1h12a1 1 0 0 0 1-1V8M10 12h4"/></svg>';
+    const main = document.createElement('div');
+    main.className = 'chat-main';
+    const name = document.createElement('div');
+    name.className = 'chat-name';
+    name.textContent = 'المحادثات المؤرشفة';
+    const count = document.createElement('div');
+    count.className = 'chat-preview';
+    count.textContent = archived.length === 1 ? 'محادثة واحدة' : archived.length + ' محادثات';
+    main.append(name, count);
+    li.append(icon, main);
+    li.addEventListener('click', openArchive);
+    list.append(li);
+  }
+
+  if (state.hiddenCount > 0) {
+    const li = document.createElement('li');
+    li.className = 'chat-item archive-row hidden-row';
+    const icon = document.createElement('div');
+    icon.className = 'archive-icon';
+    icon.innerHTML =
+      '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M2 12s3.6-6 10-6 10 6 10 6-3.6 6-10 6-10-6-10-6z"/><circle cx="12" cy="12" r="2.6"/><path d="M4 20L20 4"/></svg>';
+    const main = document.createElement('div');
+    main.className = 'chat-main';
+    const name = document.createElement('div');
+    name.className = 'chat-name';
+    name.textContent = 'المحادثات المخفية';
+    const count = document.createElement('div');
+    count.className = 'chat-preview';
+    count.textContent = state.hiddenCount === 1 ? 'محادثة واحدة' : state.hiddenCount + ' محادثات';
+    main.append(name, count);
+    li.append(icon, main);
+    li.addEventListener('click', openHidden);
     list.append(li);
   }
 
@@ -483,7 +583,7 @@ function renderChats() {
 }
 
 function updateTitle() {
-  const unread = state.chats.reduce((sum, c) => sum + (c.unread || 0), 0);
+  const unread = state.chats.reduce((sum, c) => sum + (c.muted ? 0 : c.unread || 0), 0);
   document.title = unread > 0 ? `(${unread}) شاتك` : 'شاتك';
 }
 
@@ -491,6 +591,7 @@ async function refreshChats() {
   try {
     const data = await api('/api/chats');
     state.chats = data.chats || [];
+    state.hiddenCount = data.hidden || 0;
     renderChats();
   } catch (err) {
     if (err.status === 401) handleSignedOut();
@@ -599,10 +700,12 @@ function activeTarget() {
   return state.active.type === 'group' ? { group: state.active.id } : { to: state.active.id };
 }
 
-async function openChat(target) {
+async function openChat(target, opts = {}) {
   state.active = target;
   state.messages = [];
   state.groupMembers = [];
+  clearReply();
+  clearEdit();
 
   if (target.type === 'group') {
     $('#peer-name').textContent = target.group ? target.group.name : 'جروب';
@@ -621,8 +724,9 @@ async function openChat(target) {
   showScreen('chat');
 
   try {
-    const query =
+    let query =
       target.type === 'group' ? 'group=' + encodeURIComponent(target.id) : 'peer=' + encodeURIComponent(target.id);
+    if (opts.aroundId) query += '&before=' + (Number(opts.aroundId) + 1);
     const data = await api('/api/messages?' + query);
     state.messages = data.messages || [];
     if (target.type === 'group') {
@@ -634,6 +738,7 @@ async function openChat(target) {
       setPeerStatus(!!data.online);
     }
     renderMessages();
+    if (opts.highlight) highlightMessage(opts.highlight);
     await markRead();
   } catch (err) {
     if (err.status === 401) {
@@ -722,6 +827,33 @@ function bubble(message) {
     el.append(who);
   }
 
+  if (message.replyTo && message.kind !== 'deleted') {
+    const quote = document.createElement('div');
+    quote.className = 'msg-quote';
+    const qName = document.createElement('div');
+    qName.className = 'msg-quote-name';
+    if (message.replyTo.from === state.me.id) qName.textContent = 'إنت';
+    else if (state.active && state.active.type === 'group') qName.textContent = senderName({ from: message.replyTo.from });
+    else qName.textContent = $('#peer-name').textContent || '';
+    const qText = document.createElement('div');
+    qText.className = 'msg-quote-text';
+    const qKind = message.replyTo.kind;
+    qText.textContent =
+      qKind === 'image'
+        ? '📷 صورة'
+        : qKind === 'voice'
+        ? '🎤 رسالة صوتية'
+        : qKind === 'deleted'
+        ? 'رسالة اتحذفت'
+        : message.replyTo.body || '';
+    quote.append(qName, qText);
+    quote.addEventListener('click', (event) => {
+      event.stopPropagation();
+      jumpToMessage(message.replyTo.id);
+    });
+    el.append(quote);
+  }
+
   if (message.kind === 'deleted') {
     const gone = document.createElement('span');
     gone.className = 'msg-text msg-deleted';
@@ -747,8 +879,34 @@ function bubble(message) {
     el.append(text);
   }
 
+  if (message.reactions && message.reactions.length) {
+    const wrap = document.createElement('div');
+    wrap.className = 'msg-reacts';
+    const counts = {};
+    for (const r of message.reactions) counts[r.emoji] = (counts[r.emoji] || 0) + 1;
+    for (const emoji of Object.keys(counts)) {
+      const chip = document.createElement('button');
+      chip.type = 'button';
+      const mineReact = message.reactions.some((r) => r.user === state.me.id && r.emoji === emoji);
+      chip.className = 'react-chip' + (mineReact ? ' mine' : '');
+      chip.textContent = emoji + (counts[emoji] > 1 ? ' ' + counts[emoji] : '');
+      chip.addEventListener('click', (event) => {
+        event.stopPropagation();
+        sendReaction(message.id, emoji);
+      });
+      wrap.append(chip);
+    }
+    el.append(wrap);
+  }
+
   const meta = document.createElement('div');
   meta.className = 'msg-meta';
+  if (message.edited) {
+    const edited = document.createElement('span');
+    edited.className = 'msg-edited';
+    edited.textContent = 'معدّلة';
+    meta.append(edited);
+  }
   const t = document.createElement('span');
   t.textContent = fmtTime(message.at);
   meta.append(t);
@@ -760,7 +918,7 @@ function bubble(message) {
   }
   el.append(meta);
 
-  if (mine && message.kind !== 'deleted') {
+  if (message.kind !== 'deleted') {
     attachLongPress(el, () => openMessageMenu(message));
   }
   return el;
@@ -876,6 +1034,24 @@ function renderMessages() {
   scrollToBottom(true);
 }
 
+function highlightMessage(id) {
+  const el = document.querySelector('.msg[data-id="' + id + '"]');
+  if (!el) return;
+  el.scrollIntoView({ block: 'center', behavior: 'smooth' });
+  el.classList.add('msg-flash');
+  setTimeout(() => el.classList.remove('msg-flash'), 2400);
+}
+
+function jumpToMessage(id) {
+  const el = document.querySelector('.msg[data-id="' + id + '"]');
+  if (el) {
+    highlightMessage(id);
+    return;
+  }
+  if (!state.active) return;
+  openChat(state.active, { aroundId: id, highlight: id });
+}
+
 function appendMessage(message) {
   if (state.messages.some((m) => m.id === message.id)) return;
   const box = $('#messages');
@@ -920,13 +1096,29 @@ $('#composer').addEventListener('submit', async (event) => {
   input.value = '';
   autoGrow(input);
 
+  if (state.editing) {
+    const target = state.editing;
+    try {
+      const data = await api('/api/messages/' + target.id, { method: 'PATCH', body: { body } });
+      applyEditedMessage(data.message);
+      clearEdit();
+      toast('اتعدلت الرسالة');
+    } catch (err) {
+      input.value = body;
+      autoGrow(input);
+      toast(err.message || 'مش قادر يعدّل');
+    }
+    return;
+  }
+
   try {
     const data = await api('/api/messages', {
       method: 'POST',
-      body: { ...activeTarget(), body, kind: 'text' },
+      body: { ...activeTarget(), body, kind: 'text', replyTo: state.replyTo ? state.replyTo.id : undefined },
     });
     appendMessage(data.message);
     bumpChat(data.message);
+    clearReply();
   } catch (err) {
     input.value = body;
     autoGrow(input);
@@ -973,7 +1165,9 @@ async function compressImage(file, maxSide = 1600, quality = 0.85) {
 }
 
 async function uploadMedia(blob, kind, extra = {}) {
-  const params = new URLSearchParams({ kind, ...activeTarget() });
+  const params = new URLSearchParams({ kind });
+  if (state.active.type === 'group') params.set('group', state.active.id);
+  else params.set('peer', state.active.id);
   for (const [k, v] of Object.entries(extra)) {
     if (v !== null && v !== undefined) params.set(k, String(v));
   }
@@ -996,10 +1190,11 @@ async function uploadMedia(blob, kind, extra = {}) {
 async function sendMediaMessage(media, kind) {
   const data = await api('/api/messages', {
     method: 'POST',
-    body: { ...activeTarget(), kind, mediaId: media.id, body: '' },
+    body: { ...activeTarget(), kind, mediaId: media.id, body: '', replyTo: state.replyTo ? state.replyTo.id : undefined },
   });
   appendMessage(data.message);
   bumpChat(data.message);
+  clearReply();
 }
 
 $('#btn-attach').addEventListener('click', () => {
@@ -1165,6 +1360,8 @@ function applyProfileActions(isMe) {
   show('profile-unblock', !isMe && rel.status === 'blocked_by_me');
   show('profile-block', !isMe && (rel.status === 'can_message' || rel.status === 'pending_out'));
   show('profile-logout', isMe);
+  show('wallpaper-row', isMe);
+  show('lock-row', isMe);
 
   const pending = $('#profile-pending');
   const messages = {
@@ -1263,10 +1460,139 @@ $('#profile-unblock').addEventListener('click', async () => {
 
 /* ------------------------- قائمة خيارات المحادثة ------------------------- */
 
-function openChatMenu(peer) {
-  state.menuPeer = peer;
-  $('#chat-menu-title').textContent = peer.displayName || peer.username;
+function openChatMenu(chat) {
+  state.menuChat = chat;
+  state.menuPeer = chat.type === 'dm' ? chat.peer : null;
+  $('#chat-menu-title').textContent =
+    chat.type === 'group' ? chat.group.name : chat.peer.displayName || chat.peer.username;
+  $('#chat-mute').textContent = chat.muted ? 'إلغاء كتم الإشعارات' : 'كتم الإشعارات';
+  $('#chat-archive').textContent = chat.archived ? 'إلغاء الأرشفة' : 'أرشفة المحادثة';
+  $('#chat-hide').hidden = chat.type !== 'dm';
+  $('#chat-block').hidden = chat.type !== 'dm';
   openSheet('sheet-chat');
+}
+
+async function setChatPref(chat, patch) {
+  const data = await api('/api/chats/prefs', { method: 'POST', body: { key: chat.key, ...patch } });
+  if (data && data.pref) Object.assign(chat, data.pref);
+  renderChats();
+  return data;
+}
+
+$('#chat-mute').addEventListener('click', async () => {
+  const chat = state.menuChat;
+  if (!chat) return;
+  try {
+    await setChatPref(chat, { muted: !chat.muted });
+    closeSheet('sheet-chat');
+    toast(chat.muted ? 'اتكتمت الإشعارات 🔕' : 'الإشعارات رجعت 🔔');
+  } catch (err) {
+    toast(err.message);
+  }
+});
+
+$('#chat-archive').addEventListener('click', async () => {
+  const chat = state.menuChat;
+  if (!chat) return;
+  try {
+    await setChatPref(chat, { archived: !chat.archived });
+    closeSheet('sheet-chat');
+    toast(chat.archived ? 'اتأرشفت — هتلاقيها في المحادثات المؤرشفة' : 'رجعت للقائمة');
+  } catch (err) {
+    toast(err.message);
+  }
+});
+
+async function openHidden() {
+  const list = $('#hidden-list');
+  list.innerHTML = '';
+  try {
+    const data = await api('/api/chats/hidden');
+    const items = data.hidden || [];
+    $('#hidden-empty').hidden = items.length > 0;
+    for (const item of items) {
+      const li = document.createElement('li');
+      li.className = 'chat-item';
+      li.append(avatarEl(item.peer));
+      const main = document.createElement('div');
+      main.className = 'chat-main';
+      const name = document.createElement('div');
+      name.className = 'chat-name';
+      name.textContent = item.peer.displayName || item.peer.username;
+      const preview = document.createElement('div');
+      preview.className = 'chat-preview';
+      preview.textContent = item.last
+        ? previewText({ type: 'dm', peer: item.peer, last: item.last })
+        : 'مفيش رسايل';
+      main.append(name, preview);
+      const btn = document.createElement('button');
+      btn.type = 'button';
+      btn.className = 'btn btn-ghost btn-small';
+      btn.textContent = 'استرجاع';
+      btn.addEventListener('click', async (event) => {
+        event.stopPropagation();
+        try {
+          await api('/api/chats/unhide', { method: 'POST', body: { peer: item.peer.id } });
+          toast('رجعت للقايمة');
+          await refreshChats();
+          await openHidden();
+        } catch (err) {
+          toast(err.message);
+        }
+      });
+      li.append(main, btn);
+      li.addEventListener('click', () => {
+        closeSheet('sheet-hidden');
+        openChat({ type: 'dm', id: item.peer.id, peer: item.peer });
+      });
+      list.append(li);
+    }
+    openSheet('sheet-hidden');
+  } catch (err) {
+    toast(err.message);
+  }
+}
+
+function openArchive() {
+  const list = $('#archive-list');
+  list.innerHTML = '';
+  const archived = state.chats.filter((c) => c.archived);
+  $('#archive-empty').hidden = archived.length > 0;
+  for (const chat of archived) {
+    const li = document.createElement('li');
+    li.className = 'chat-item';
+    const av = chat.type === 'group' ? groupAvatarEl(chat.group) : avatarEl(chat.peer);
+    const main = document.createElement('div');
+    main.className = 'chat-main';
+    const name = document.createElement('div');
+    name.className = 'chat-name';
+    name.textContent = chat.type === 'group' ? chat.group.name : chat.peer.displayName || chat.peer.username;
+    const preview = document.createElement('div');
+    preview.className = 'chat-preview';
+    preview.textContent = previewText(chat);
+    main.append(name, preview);
+    const un = document.createElement('button');
+    un.type = 'button';
+    un.className = 'btn btn-ghost btn-small';
+    un.textContent = 'إلغاء الأرشفة';
+    un.addEventListener('click', async (event) => {
+      event.stopPropagation();
+      try {
+        await setChatPref(chat, { archived: false });
+        openArchive();
+      } catch (err) {
+        toast(err.message);
+      }
+    });
+    li.append(av, main, un);
+    li.addEventListener('click', () => {
+      closeSheet('sheet-archive');
+      if (chat.type === 'group') openChat({ type: 'group', id: chat.id, group: chat.group });
+      else openChat({ type: 'dm', id: chat.peer.id, peer: chat.peer });
+    });
+    list.append(li);
+  }
+  openSheet('sheet-archive');
 }
 
 $('#chat-hide').addEventListener('click', async () => {
@@ -1298,10 +1624,122 @@ $('#chat-block').addEventListener('click', async () => {
 
 /* ------------------------- حذف رسالة للجميع ------------------------- */
 
+const REACTION_PALETTE = ['👍', '❤️', '😂', '😮', '😢', '🙏'];
+
+function renderReactionRow(message) {
+  const row = $('#react-row');
+  row.innerHTML = '';
+  for (const emoji of REACTION_PALETTE) {
+    const btn = document.createElement('button');
+    btn.type = 'button';
+    btn.className = 'react-pick';
+    btn.textContent = emoji;
+    const active = (message.reactions || []).some((r) => r.user === state.me.id && r.emoji === emoji);
+    if (active) btn.classList.add('active');
+    btn.addEventListener('click', () => {
+      closeSheet('sheet-msg');
+      sendReaction(message.id, emoji);
+    });
+    row.append(btn);
+  }
+}
+
 function openMessageMenu(message) {
   state.menuMessage = message;
+  const mine = message.from === state.me.id;
+  $('#msg-delete').hidden = !mine;
+  $('#msg-edit').hidden = !(mine && message.kind === 'text');
+  renderReactionRow(message);
   openSheet('sheet-msg');
 }
+
+async function sendReaction(messageId, emoji) {
+  try {
+    const data = await api('/api/messages/' + messageId + '/react', { method: 'POST', body: { emoji } });
+    applyReactions(messageId, data.reactions);
+  } catch (err) {
+    toast(err.message || 'مش قادر يحط التفاعل');
+  }
+}
+
+function applyReactions(messageId, reactions) {
+  const m = state.messages.find((x) => x.id === messageId);
+  if (!m) return;
+  m.reactions = reactions || [];
+  const el = document.querySelector('.msg[data-id="' + messageId + '"]');
+  if (el) el.replaceWith(bubble(m));
+}
+
+$('#msg-edit').addEventListener('click', () => {
+  const message = state.menuMessage;
+  if (!message) return;
+  closeSheet('sheet-msg');
+  startEdit(message);
+});
+
+function startEdit(message) {
+  clearReply();
+  state.editing = message;
+  const input = $('#input');
+  input.value = message.body || '';
+  autoGrow(input);
+  $('#edit-bar').hidden = false;
+  $('#edit-bar-text').textContent = message.body ? message.body.slice(0, 60) : 'رسالة';
+  input.focus();
+}
+
+function clearEdit() {
+  state.editing = null;
+  const bar = $('#edit-bar');
+  if (bar) bar.hidden = true;
+}
+
+$('#edit-cancel').addEventListener('click', () => {
+  clearEdit();
+  const input = $('#input');
+  input.value = '';
+  autoGrow(input);
+});
+
+function applyEditedMessage(message) {
+  const index = state.messages.findIndex((m) => m.id === message.id);
+  if (index >= 0) state.messages[index] = { ...state.messages[index], ...message };
+  const el = document.querySelector('.msg[data-id="' + message.id + '"]');
+  if (el && index >= 0) el.replaceWith(bubble(state.messages[index]));
+}
+
+$('#msg-reply').addEventListener('click', () => {
+  const message = state.menuMessage;
+  if (!message) return;
+  closeSheet('sheet-msg');
+  startReply(message);
+});
+
+function startReply(message) {
+  clearEdit();
+  state.replyTo = message;
+  let name = '';
+  if (message.from === state.me.id) name = 'إنت';
+  else if (state.active && state.active.type === 'group') name = senderName(message);
+  else name = $('#peer-name').textContent || 'الطرف التاني';
+  $('#reply-bar-name').textContent = 'رد على ' + name;
+  const kind = message.kind;
+  $('#reply-bar-text').textContent =
+    kind === 'image' ? '📷 صورة' : kind === 'voice' ? '🎤 رسالة صوتية' : message.body || '';
+  $('#reply-bar').hidden = false;
+  const input = $('#input');
+  if (input) input.focus();
+}
+
+function clearReply() {
+  state.replyTo = null;
+  const bar = $('#reply-bar');
+  if (bar) bar.hidden = true;
+  const text = $('#reply-bar-text');
+  if (text) text.textContent = '';
+}
+
+$('#reply-cancel').addEventListener('click', clearReply);
 
 $('#msg-delete').addEventListener('click', async () => {
   const message = state.menuMessage;
@@ -1637,6 +2075,11 @@ async function openGroupInfo() {
     state.groupMembers = group.members;
 
     $('#gi-title').textContent = group.name;
+    const giAvatar = groupAvatarEl(group, 'avatar-xl');
+    giAvatar.id = 'gi-avatar';
+    const oldAvatar = $('#gi-avatar');
+    if (oldAvatar) oldAvatar.replaceWith(giAvatar);
+    $('#gi-photo-btn').hidden = group.ownerId !== state.me.id;
     $('#gi-count').textContent = memberLabel(group.members.length);
     const list = $('#gi-members');
     list.innerHTML = '';
@@ -1654,6 +2097,29 @@ async function openGroupInfo() {
         name.append(badge);
       }
       li.append(name);
+      if (group.ownerId === state.me.id && member.id !== group.ownerId) {
+        const rm = document.createElement('button');
+        rm.type = 'button';
+        rm.className = 'icon-btn member-remove';
+        rm.setAttribute('aria-label', 'شيل من الجروب');
+        rm.textContent = '✕';
+        rm.addEventListener('click', async (event) => {
+          event.stopPropagation();
+          if (!confirm('تشيل ' + (member.displayName || member.username) + ' من الجروب؟')) return;
+          try {
+            await api('/api/groups/' + encodeURIComponent(state.active.id) + '/remove', {
+              method: 'POST',
+              body: { userId: member.id },
+            });
+            toast('اتشال من الجروب');
+            await refreshChats();
+            await openGroupInfo();
+          } catch (err) {
+            toast(err.message);
+          }
+        });
+        li.append(rm);
+      }
       li.addEventListener('click', () => {
         closeSheet('sheet-group-info');
         openProfile(member.id);
@@ -1669,6 +2135,40 @@ async function openGroupInfo() {
     toast(err.message);
   }
 }
+
+$('#gi-photo-btn').addEventListener('click', () => $('#group-photo-input').click());
+
+$('#group-photo-input').addEventListener('change', async (event) => {
+  const file = event.target.files && event.target.files[0];
+  event.target.value = '';
+  if (!file || !state.active || state.active.type !== 'group') return;
+  try {
+    toast('بنرفع الصورة…');
+    const { blob } = await compressImage(file, 800, 0.85);
+    const res = await fetch('/api/groups/' + encodeURIComponent(state.active.id) + '/photo', {
+      method: 'POST',
+      credentials: 'same-origin',
+      headers: { 'Content-Type': blob.type || 'image/jpeg' },
+      body: blob,
+    });
+    let data = {};
+    try {
+      data = await res.json();
+    } catch {
+      data = {};
+    }
+    if (!res.ok) throw new Error(data.message || 'مش قادر يرفع الصورة');
+    if (data.group) {
+      state.active.group = data.group;
+      $('#peer-avatar').replaceWith(Object.assign(groupAvatarEl(data.group), { id: 'peer-avatar' }));
+    }
+    await refreshChats();
+    await openGroupInfo();
+    toast('اتغيرت صورة الجروب');
+  } catch (err) {
+    toast(err.message);
+  }
+});
 
 $('#peer-btn').addEventListener('click', () => {
   if (!state.active) return;
@@ -1779,8 +2279,28 @@ function handleEvent(payload) {
       appendMessage(m);
       if (m.from !== state.me.id) markRead();
     }
+    const chatKey = m.groupId ? 'g:' + m.groupId : 'dm:' + (m.from === state.me.id ? m.to : m.from);
+    const chat = findChat(chatKey);
     bumpChat(m);
-    if (m.from !== state.me.id && !inActiveChat) toast(m.groupId ? 'رسالة جديدة في جروب' : 'رسالة جديدة');
+    if (m.from !== state.me.id && !inActiveChat && !(chat && chat.muted)) {
+      toast(m.groupId ? 'رسالة جديدة في جروب' : 'رسالة جديدة');
+    }
+  }
+
+  if (payload.type === 'group-updated') {
+    refreshChats();
+    if (state.active && state.active.type === 'group' && state.active.id === payload.groupId) {
+      openGroupInfo().catch(() => {});
+    }
+  }
+
+  if (payload.type === 'chat-removed') {
+    if (state.active && state.active.type === 'group' && state.active.id === payload.groupId) {
+      state.active = null;
+      showScreen('list');
+      toast('اتشلت من الجروب');
+    }
+    refreshChats();
   }
 
   if (payload.type === 'read') {
@@ -1831,6 +2351,14 @@ function handleEvent(payload) {
 
   if (payload.type === 'message-deleted') {
     markMessageDeleted(payload.id);
+  }
+
+  if (payload.type === 'reaction') {
+    applyReactions(payload.messageId, payload.reactions);
+  }
+
+  if (payload.type === 'message-edited') {
+    applyEditedMessage(payload.message);
   }
 }
 
@@ -1890,12 +2418,499 @@ window.addEventListener('appinstalled', () => {
   toast('تم تثبيت شاتك على الشاشة 🎉');
 });
 
+/* --------------------------- الإشعارات --------------------------- */
+
+const PUSH_ASKED_KEY = 'chatk-push-asked';
+
+function urlBase64ToUint8Array(base64String) {
+  const padding = '='.repeat((4 - (base64String.length % 4)) % 4);
+  const base64 = (base64String + padding).replace(/-/g, '+').replace(/_/g, '/');
+  const raw = atob(base64);
+  const out = new Uint8Array(raw.length);
+  for (let i = 0; i < raw.length; i++) out[i] = raw.charCodeAt(i);
+  return out;
+}
+
+function showPushBanner(text) {
+  const el = $('#push-banner');
+  if (!el) return;
+  $('#push-banner-text').textContent = text;
+  $('#push-enable').hidden = !(state.push && state.push.enabled);
+  el.hidden = false;
+}
+
+function hidePushBanner() {
+  const el = $('#push-banner');
+  if (el) el.hidden = true;
+}
+
+async function initPush() {
+  if (!('serviceWorker' in navigator) || !('PushManager' in window) || !('Notification' in window)) {
+    showPushBanner('المتصفح ده مش بيدعم الإشعارات');
+    return;
+  }
+  let info = null;
+  try {
+    info = await api('/api/push/key');
+  } catch {
+    info = null;
+  }
+  state.push = info || { enabled: false, reason: 'مش قادر يجيب إعدادات الإشعارات من السيرفر' };
+  if (!state.push.enabled) {
+    showPushBanner(state.push.reason || 'الإشعارات مش مفعّلة على السيرفر');
+    return;
+  }
+  hidePushBanner();
+  const reg = await navigator.serviceWorker.ready.catch(() => null);
+  if (!reg) return;
+  if (Notification.permission === 'granted') {
+    await subscribePush(reg, false);
+    return;
+  }
+  if (Notification.permission === 'denied') {
+    showPushBanner('الإشعارات مرفوضة من إعدادات المتصفح — افتحها من إعدادات الموقع');
+    return;
+  }
+  if (!localStorage.getItem(PUSH_ASKED_KEY)) openSheet('sheet-push');
+}
+
+async function subscribePush(reg, ask) {
+  try {
+    if (ask) {
+      const perm = await Notification.requestPermission();
+      if (perm !== 'granted') {
+        localStorage.setItem(PUSH_ASKED_KEY, '1');
+        showPushBanner('الإشعارات مقفولة — تقدر تفتحها من إعدادات المتصفح');
+        return false;
+      }
+    }
+    let sub = await reg.pushManager.getSubscription();
+    if (!sub) {
+      sub = await reg.pushManager.subscribe({
+        userVisibleOnly: true,
+        applicationServerKey: urlBase64ToUint8Array(state.push.publicKey),
+      });
+    }
+    await api('/api/push/subscribe', { method: 'POST', body: { subscription: sub.toJSON() } });
+    localStorage.setItem(PUSH_ASKED_KEY, '1');
+    hidePushBanner();
+    return true;
+  } catch (err) {
+    showPushBanner('مش قادر يفعّل الإشعارات: ' + (err.message || 'خطأ غير معروف'));
+    return false;
+  }
+}
+
+$('#push-enable').addEventListener('click', async () => {
+  if (!state.push || !state.push.enabled) {
+    openSheet('sheet-push');
+    return;
+  }
+  const reg = await navigator.serviceWorker.ready.catch(() => null);
+  if (!reg) {
+    toast('المتصفح لسه بيسجّل التطبيق — جرّب تاني');
+    return;
+  }
+  const ok = await subscribePush(reg, true);
+  if (ok) {
+    toast('الإشعارات اتفعّلت ✅');
+    closeSheet('sheet-push');
+  }
+});
+
+$('#push-allow').addEventListener('click', async () => {
+  const reg = await navigator.serviceWorker.ready.catch(() => null);
+  if (!reg) {
+    toast('المتصفح لسه بيسجّل التطبيق — جرّب تاني');
+    return;
+  }
+  const ok = await subscribePush(reg, true);
+  if (ok) {
+    closeSheet('sheet-push');
+    toast('الإشعارات اتفعّلت ✅');
+  }
+});
+
+async function openChatByKey(type, id) {
+  if (!id) return;
+  try {
+    if (type === 'group') {
+      const data = await api('/api/groups/' + encodeURIComponent(id));
+      openChat({ type: 'group', id, group: data.group });
+    } else {
+      const data = await api('/api/profile/' + encodeURIComponent(id));
+      openChat({ type: 'dm', id, peer: data.user });
+    }
+  } catch (err) {
+    toast(err.message || 'مش قادر يفتح المحادثة');
+  }
+}
+
+function handleSwMessage(event) {
+  const data = event.data || {};
+  if (data.type === 'open-chat' && data.chatId) openChatByKey(data.chatType, data.chatId);
+}
+
+function handleDeepLink() {
+  let params;
+  try {
+    params = new URLSearchParams(location.search);
+  } catch {
+    return;
+  }
+  const chat = params.get('chat');
+  if (!chat) return;
+  history.replaceState(null, '', location.pathname);
+  if (chat.startsWith('g:')) openChatByKey('group', chat.slice(2));
+  else if (chat.startsWith('dm:')) openChatByKey('dm', chat.slice(3));
+}
+
+/* --------------------------- قفل التطبيق --------------------------- */
+
+const LOCK_KEY = 'chatk-lock';
+const LOCK_ITER = 150000;
+
+function lockConfig() {
+  try {
+    const raw = localStorage.getItem(LOCK_KEY);
+    return raw ? JSON.parse(raw) : null;
+  } catch {
+    return null;
+  }
+}
+
+function setLockConfig(cfg) {
+  try {
+    localStorage.setItem(LOCK_KEY, JSON.stringify(cfg));
+  } catch {
+    /* التخزين المحلي مقفول */
+  }
+}
+
+function clearLockConfig() {
+  try {
+    localStorage.removeItem(LOCK_KEY);
+  } catch {
+    /* مش مشكلة */
+  }
+}
+
+function bufToB64(buf) {
+  let bin = '';
+  const bytes = new Uint8Array(buf);
+  for (let i = 0; i < bytes.length; i++) bin += String.fromCharCode(bytes[i]);
+  return btoa(bin).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
+}
+
+function b64ToBuf(str) {
+  const b64 = String(str).replace(/-/g, '+').replace(/_/g, '/');
+  const bin = atob(b64 + '='.repeat((4 - (b64.length % 4)) % 4));
+  const out = new Uint8Array(bin.length);
+  for (let i = 0; i < bin.length; i++) out[i] = bin.charCodeAt(i);
+  return out;
+}
+
+async function pinHash(pin, saltB64, iter) {
+  const key = await crypto.subtle.importKey('raw', new TextEncoder().encode(pin), 'PBKDF2', false, ['deriveBits']);
+  const bits = await crypto.subtle.deriveBits(
+    { name: 'PBKDF2', salt: b64ToBuf(saltB64), iterations: iter, hash: 'SHA-256' },
+    key,
+    256
+  );
+  return bufToB64(bits);
+}
+
+async function savePin(pin) {
+  const salt = bufToB64(crypto.getRandomValues(new Uint8Array(16)));
+  const hash = await pinHash(pin, salt, LOCK_ITER);
+  const prev = lockConfig();
+  const cfg = { v: 1, salt, iter: LOCK_ITER, hash, bio: prev ? prev.bio || null : null };
+  setLockConfig(cfg);
+  return cfg;
+}
+
+async function checkPin(pin) {
+  const cfg = lockConfig();
+  if (!cfg) return true;
+  return (await pinHash(pin, cfg.salt, cfg.iter)) === cfg.hash;
+}
+
+async function bioAvailable() {
+  if (!window.PublicKeyCredential || !navigator.credentials) return false;
+  try {
+    return await PublicKeyCredential.isUserVerifyingPlatformAuthenticatorAvailable();
+  } catch {
+    return false;
+  }
+}
+
+async function enableBio() {
+  const cfg = lockConfig();
+  if (!cfg) return false;
+  const cred = await navigator.credentials.create({
+    publicKey: {
+      challenge: crypto.getRandomValues(new Uint8Array(32)),
+      rp: { name: 'شاتك', id: location.hostname },
+      user: {
+        id: new TextEncoder().encode(state.me ? state.me.id : 'chatk'),
+        name: state.me ? state.me.username : 'chatk',
+        displayName: state.me ? state.me.displayName || state.me.username : 'شاتك',
+      },
+      pubKeyCredParams: [
+        { type: 'public-key', alg: -7 },
+        { type: 'public-key', alg: -257 },
+      ],
+      authenticatorSelection: { authenticatorAttachment: 'platform', userVerification: 'required', residentKey: 'preferred' },
+      timeout: 60000,
+      attestation: 'none',
+    },
+  });
+  if (!cred) return false;
+  cfg.bio = bufToB64(cred.rawId);
+  setLockConfig(cfg);
+  return true;
+}
+
+async function unlockWithBio() {
+  const cfg = lockConfig();
+  if (!cfg || !cfg.bio) return false;
+  const res = await navigator.credentials.get({
+    publicKey: {
+      challenge: crypto.getRandomValues(new Uint8Array(32)),
+      rpId: location.hostname,
+      allowCredentials: [{ id: b64ToBuf(cfg.bio), type: 'public-key' }],
+      userVerification: 'required',
+      timeout: 60000,
+    },
+  });
+  return !!res;
+}
+
+function showLock() {
+  const cfg = lockConfig();
+  if (!cfg) return;
+  state.locked = true;
+  $('#lock').hidden = false;
+  $('#lock-pin').value = '';
+  $('#lock-password').value = '';
+  $('#lock-recover').hidden = true;
+  $('#lock-error').textContent = '';
+  $('#lock-bio').hidden = !cfg.bio;
+  setTimeout(() => $('#lock-pin').focus(), 150);
+}
+
+function hideLock() {
+  state.locked = false;
+  $('#lock').hidden = true;
+  $('#lock-pin').value = '';
+  $('#lock-error').textContent = '';
+}
+
+async function tryUnlock() {
+  const pin = $('#lock-pin').value.trim();
+  if (pin.length !== 4) {
+    $('#lock-error').textContent = 'الرقم ٤ أرقام';
+    return;
+  }
+  if (await checkPin(pin)) {
+    hideLock();
+    return;
+  }
+  $('#lock-error').textContent = 'الرقم مش صح';
+  $('#lock-pin').value = '';
+}
+
+$('#lock-submit').addEventListener('click', tryUnlock);
+$('#lock-pin').addEventListener('keydown', (event) => {
+  if (event.key === 'Enter') {
+    event.preventDefault();
+    tryUnlock();
+  }
+});
+
+$('#lock-bio').addEventListener('click', async () => {
+  try {
+    if (await unlockWithBio()) hideLock();
+    else $('#lock-error').textContent = 'مش قادر يتحقق من البصمة';
+  } catch {
+    $('#lock-error').textContent = 'البصمة مش متاحة دلوقتي — استخدم الرقم';
+  }
+});
+
+$('#lock-forgot').addEventListener('click', () => {
+  $('#lock-recover').hidden = false;
+  $('#lock-password').focus();
+});
+
+$('#lock-recover-btn').addEventListener('click', async () => {
+  const password = $('#lock-password').value;
+  if (!password) {
+    $('#lock-error').textContent = 'اكتب كلمة المرور';
+    return;
+  }
+  try {
+    await api('/api/login', { method: 'POST', body: { username: state.me ? state.me.username : '', password } });
+    clearLockConfig();
+    hideLock();
+    toast('اتشال القفل — تقدر تحدد رقم جديد من البروفايل');
+  } catch (err) {
+    $('#lock-error').textContent = err.message || 'كلمة المرور مش صح';
+  }
+});
+
+$('#lock-setup').addEventListener('click', async () => {
+  const cfg = lockConfig();
+  $('#lock-pin-new').value = '';
+  $('#lock-pin-confirm').value = '';
+  $('#lock-remove').hidden = !cfg;
+  const canBio = await bioAvailable();
+  $('#bio-row').hidden = !(canBio && cfg);
+  $('#bio-toggle').checked = !!(cfg && cfg.bio);
+  openSheet('sheet-lock');
+});
+
+$('#lock-save').addEventListener('click', async () => {
+  const pin = $('#lock-pin-new').value.trim();
+  const confirmPin = $('#lock-pin-confirm').value.trim();
+  if (!/^\d{4}$/.test(pin)) {
+    toast('الرقم لازم ٤ أرقام');
+    return;
+  }
+  if (pin !== confirmPin) {
+    toast('الرقمين مش زي بعض');
+    return;
+  }
+  try {
+    await savePin(pin);
+    closeSheet('sheet-lock');
+    toast('اتحفظ القفل ✅');
+  } catch (err) {
+    toast('مش قادر يحفظ القفل');
+  }
+});
+
+$('#lock-remove').addEventListener('click', () => {
+  clearLockConfig();
+  closeSheet('sheet-lock');
+  toast('اتشال القفل');
+});
+
+$('#bio-toggle').addEventListener('change', async (event) => {
+  const cfg = lockConfig();
+  if (!cfg) return;
+  if (event.target.checked) {
+    try {
+      const ok = await enableBio();
+      if (!ok) throw new Error('no credential');
+      toast('اتفعّلت البصمة ✅');
+    } catch {
+      event.target.checked = false;
+      toast('البصمة مش متاحة على الجهاز ده');
+    }
+  } else {
+    cfg.bio = null;
+    setLockConfig(cfg);
+    toast('اتشالت البصمة');
+  }
+});
+
+document.addEventListener('visibilitychange', () => {
+  if (document.visibilityState === 'hidden') {
+    state.hiddenAt = Date.now();
+    return;
+  }
+  if (state.hiddenAt && lockConfig() && !state.locked && state.me) showLock();
+});
+
+/* --------------------- البحث في الرسايل --------------------- */
+
+let msgSearchTimer = null;
+
+$('#msg-search').addEventListener('input', () => {
+  const q = $('#msg-search').value.trim();
+  $('#msg-search-clear').hidden = !q;
+  clearTimeout(msgSearchTimer);
+  const hint = $('#msg-search-hint');
+  if (q.length < 2) {
+    $('#msg-search-panel').hidden = true;
+    $('#msg-search-results').innerHTML = '';
+    hint.hidden = false;
+    hint.textContent = 'اكتب كلمتين على الأقل';
+    return;
+  }
+  $('#msg-search-panel').hidden = false;
+  msgSearchTimer = setTimeout(() => runMessageSearch(q), 350);
+});
+
+$('#msg-search-clear').addEventListener('click', () => {
+  $('#msg-search').value = '';
+  $('#msg-search-clear').hidden = true;
+  $('#msg-search-panel').hidden = true;
+  $('#msg-search-results').innerHTML = '';
+});
+
+async function runMessageSearch(q) {
+  const hint = $('#msg-search-hint');
+  hint.hidden = true;
+  try {
+    const data = await api('/api/search/messages?q=' + encodeURIComponent(q));
+    const results = data.results || [];
+    const list = $('#msg-search-results');
+    list.innerHTML = '';
+    if (!results.length) {
+      hint.hidden = false;
+      hint.textContent = 'مفيش رسايل فيها الكلمة دي';
+      return;
+    }
+    for (const r of results) {
+      const li = document.createElement('li');
+      li.className = 'search-result';
+      const top = document.createElement('div');
+      top.className = 'search-result-top';
+      const where = document.createElement('span');
+      where.className = 'search-result-where';
+      where.textContent = r.chatType === 'group' ? r.groupName : r.peerName || r.peerUsername;
+      const when = document.createElement('span');
+      when.className = 'search-result-time';
+      when.textContent = fmtListTime(r.at);
+      top.append(where, when);
+      const text = document.createElement('div');
+      text.className = 'search-result-text';
+      const who = r.from === state.me.id ? 'إنت' : r.fromName;
+      text.textContent = (who ? who + ': ' : '') + r.body;
+      li.append(top, text);
+      li.addEventListener('click', () => {
+        $('#msg-search').value = '';
+        $('#msg-search-clear').hidden = true;
+        $('#msg-search-panel').hidden = true;
+        $('#msg-search-results').innerHTML = '';
+        if (r.chatType === 'group') {
+          openChat({ type: 'group', id: r.chatId, group: { id: r.chatId, name: r.groupName } }, { aroundId: r.id, highlight: r.id });
+        } else {
+          openChat(
+            { type: 'dm', id: r.chatId, peer: { id: r.chatId, displayName: r.peerName, username: r.peerUsername } },
+            { aroundId: r.id, highlight: r.id }
+          );
+        }
+      });
+      list.append(li);
+    }
+  } catch (err) {
+    hint.hidden = false;
+    hint.textContent = err.message || 'مش قادر يبحث دلوقتي';
+  }
+}
+
 /* ------------------------------ البدء ------------------------------ */
 
 (async function boot() {
   initTheme();
+  applyWallpaper(wallpaperOn());
   setAuthMode('login');
   registerServiceWorker();
+  if ('serviceWorker' in navigator) {
+    navigator.serviceWorker.addEventListener('message', handleSwMessage);
+  }
   showSplash('بنجهّز التطبيق…', false);
 
   // إعدادات السيرفر (نسخة + حالة قاعدة البيانات) — بنحاول كذا مرة
@@ -1923,6 +2938,7 @@ window.addEventListener('appinstalled', () => {
       const data = await api('/api/me');
       hideSplash();
       enterApp(data);
+      handleDeepLink();
       return;
     } catch (err) {
       if (err.status === 401) {
