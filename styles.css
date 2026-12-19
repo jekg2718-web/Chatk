@@ -513,6 +513,9 @@ html[data-theme="dark"] .icon-moon { display: none; }
 .sheet-panel {
   width: 100%;
   max-height: 88dvh;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  -webkit-overflow-scrolling: touch;
   background: var(--surface);
   border-radius: 22px 22px 0 0;
   padding: 14px 14px calc(14px + env(safe-area-inset-bottom));
