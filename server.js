@@ -15,7 +15,7 @@ const DATA_DIR = process.env.DATA_DIR || path.join(__dirname, 'data');
 const DATABASE_URL = process.env.DATABASE_URL || '';
 const APP_NAME = process.env.APP_NAME || 'شاتك';   // الاسم اللي يظهر في الواجهة
 const APP_SLUG = 'Chatk';                         // الاسم الإنجليزي (الريبو والمانيفست)
-const APP_VERSION = '2.7';                        // يظهر في الشاشة عشان نتأكد إن آخر نسخة هي اللي شغالة
+const APP_VERSION = '2.8';                        // يظهر في الشاشة عشان نتأكد إن آخر نسخة هي اللي شغالة
 const SIGNUP_CODE = process.env.SIGNUP_CODE || ''; // اختياري: لو حطيته، التسجيل يحتاج كود دعوة
 
 const MAX_BODY = 4000;             // أقصى طول للرسالة النصية
@@ -3193,7 +3193,7 @@ async function handleAPI(req, res, url) {
 
 const STATIC_FILES = ['index.html', 'app.js', 'styles.css', 'splash.mp4'];
 
-const ASSETLINKS = JSON.stringify([{ relation: ['delegate_permission/common.handle_all_urls'], target: { namespace: 'android_app', package_name: 'xyz.ethiodeploy.chatk', sha256_cert_fingerprints: ['4AA4014437A6640BFCFB92783EF65DBFD350DCBD3D85087B6871B6CA4D822D30'] } }], null, 2);
+const ASSETLINKS = JSON.stringify([{ relation: ['delegate_permission/common.handle_all_urls'], target: { namespace: 'android_app', package_name: 'xyz.ethiodeploy.chatk', sha256_cert_fingerprints: ['4A:A4:01:44:37:A6:64:0B:FC:FB:92:78:3E:F6:5D:BF:D3:50:DC:BD:3D:85:08:7B:68:71:B6:CA:4D:82:2D:30'] } }], null, 2);
 
 const ASSETS = {
   '/icon-192.png': 'icon-192.png',
