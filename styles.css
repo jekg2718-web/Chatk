@@ -1278,3 +1278,25 @@ html[data-wallpaper="on"] .chat-item:active { background: var(--surface-2); }
   stroke-linecap: round;
   stroke-linejoin: round;
 }
+
+/* ================= 2.7: intro animation ================= */
+.intro {
+  position: fixed;
+  inset: 0;
+  z-index: 9999;
+  background: #261d32;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  transition: opacity .45s ease;
+}
+.intro.intro-hide { opacity: 0; pointer-events: none; }
+.intro video {
+  width: 100%;
+  height: 100%;
+  object-fit: contain;
+  display: block;
+}
+@media (prefers-reduced-motion: reduce) {
+  .intro { display: none; }
+}

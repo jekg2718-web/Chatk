@@ -2961,3 +2961,23 @@ async function runMessageSearch(q) {
 
   showSplash('السيرفر مش راضي يرد دلوقتي. اضغط "جرّب تاني".', true);
 })();
+
+/* ================= 2.7: intro animation ================= */
+(function introPlay() {
+  const el = document.getElementById("intro");
+  if (!el) return;
+  const v = document.getElementById("intro-video");
+  let done = false;
+  function hide() {
+    if (done) return;
+    done = true;
+    el.classList.add("intro-hide");
+    setTimeout(function () { el.remove(); }, 500);
+  }
+  if (!v) { hide(); return; }
+  v.addEventListener("ended", hide);
+  v.addEventListener("error", hide);
+  const pr = v.play();
+  if (pr && pr.catch) pr.catch(hide);
+  setTimeout(hide, 6000);
+})();

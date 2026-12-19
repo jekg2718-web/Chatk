@@ -15,7 +15,7 @@ const DATA_DIR = process.env.DATA_DIR || path.join(__dirname, 'data');
 const DATABASE_URL = process.env.DATABASE_URL || '';
 const APP_NAME = process.env.APP_NAME || 'شاتك';   // الاسم اللي يظهر في الواجهة
 const APP_SLUG = 'Chatk';                         // الاسم الإنجليزي (الريبو والمانيفست)
-const APP_VERSION = '2.6';                        // يظهر في الشاشة عشان نتأكد إن آخر نسخة هي اللي شغالة
+const APP_VERSION = '2.7';                        // يظهر في الشاشة عشان نتأكد إن آخر نسخة هي اللي شغالة
 const SIGNUP_CODE = process.env.SIGNUP_CODE || ''; // اختياري: لو حطيته، التسجيل يحتاج كود دعوة
 
 const MAX_BODY = 4000;             // أقصى طول للرسالة النصية
@@ -2149,6 +2149,7 @@ const MIME = {
   '.json': 'application/json; charset=utf-8',
   '.webmanifest': 'application/manifest+json; charset=utf-8',
   '.png': 'image/png',
+  '.mp4': 'video/mp4',
 };
 
 const SECURITY_HEADERS = {
@@ -3190,7 +3191,9 @@ async function handleAPI(req, res, url) {
 /* الملفات الثابتة + صفحة التطبيق                                      */
 /* ------------------------------------------------------------------ */
 
-const STATIC_FILES = ['index.html', 'app.js', 'styles.css'];
+const STATIC_FILES = ['index.html', 'app.js', 'styles.css', 'splash.mp4'];
+
+const ASSETLINKS = JSON.stringify({ relation: ['delegate_permission/common.handle_all_urls'], target: { namespace: 'android_app', package_name: 'xyz.ethiodeploy.chatk', sha256_cert_fingerprints: ['4AA4014437A6640BFCFB92783EF65DBFD350DCBD3D85087B6871B6CA4D822D30'] } }, null, 2);
 
 const ASSETS = {
   '/icon-192.png': 'icon-192.png',
@@ -3380,6 +3383,9 @@ const server = http.createServer(async (req, res) => {
     }
     if (url.pathname === '/sw.js') {
       return sendBuffer(res, 200, Buffer.from(serviceWorker(), 'utf8'), MIME['.js'], 'no-cache');
+    }
+    if (url.pathname === '/.well-known/assetlinks.json') {
+      return sendBuffer(res, 200, Buffer.from(ASSETLINKS, 'utf8'), MIME['.json'], 'public, max-age=3600');
     }
     if (ASSETS[url.pathname]) return serveStatic(req, res, ASSETS[url.pathname], 'public, max-age=86400');
     if (STATIC_FILES.includes(url.pathname.slice(1))) return serveStatic(req, res, url.pathname.slice(1));
